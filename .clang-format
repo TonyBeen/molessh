@@ -1,0 +1,27 @@
+BasedOnStyle: Google
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 120
+AccessModifierOffset: -4
+
+# C++17 Standard
+Standard: c++17
+
+# Braces and Spacing
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+
+# Include Sorting
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup
+
+# Pointer/Reference Alignment
+PointerAlignment: Left
+ReferenceAlignment: Left
+
+# Namespaces
+NamespaceIndentation: None
+FixNamespaceComments: true

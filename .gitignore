@@ -1,5 +1,7 @@
 # Prerequisites
 *.d
+!deploy/fail2ban/filter.d/
+!deploy/fail2ban/jail.d/
 
 # Compiled Object files
 *.slo
@@ -19,9 +21,9 @@
 
 # Compiled Dynamic libraries
 *.so
+*.so.*
 *.dylib
 *.dll
-*.so.*
 
 # Fortran module files
 *.mod
@@ -39,9 +41,13 @@
 *.app
 
 # Build directories
-[Bb]uild/
-[Bb]uild-*/
+build/
+Build/
+build-*/
+bin/
+lib/
 cmake-build-*/
+.cache/
 
 # CMake generated files
 CMakeFiles/
@@ -56,6 +62,13 @@ compile_commands.json
 *.log
 *.bak
 *.swp
+*.swo
+*~
+.DS_Store
+
+# IDE and Editor files
+.vscode/
+.idea/
 
 # vcpkg
 vcpkg_installed/
@@ -65,4 +78,3 @@ vcpkg_installed/
 
 # test output & cache
 Testing/
-.cache/

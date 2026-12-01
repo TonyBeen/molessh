@@ -1,0 +1,27 @@
+[submodule "3rd/libutp"]
+	path = 3rd/libutp
+	url = git@github.com:TonyBeen/eular.git
+	branch = dev/libutp
+[submodule "3rd/utils"]
+	path = 3rd/utils
+	url = git@github.com:TonyBeen/eular.git
+	branch = pkg/utils
+[submodule "3rd/upnp"]
+	path = 3rd/upnp
+	url = git@github.com:TonyBeen/upnp.git
+	branch = master
+[submodule "3rd/libssh2"]
+	path = 3rd/libssh2
+	url = https://github.com/libssh2/libssh2.git
+	branch = libssh2-1.11.1
+[submodule "3rd/libyaml"]
+	path = 3rd/libyaml
+	url = https://github.com/yaml/libyaml.git
+[submodule "3rd/libtcppunch"]
+	path = 3rd/libtcppunch
+	url = git@github.com:TonyBeen/libtcppunch.git
+	branch = master
+[submodule "3rd/log2"]
+	path = 3rd/log2
+	url = git@github.com:TonyBeen/log2.git
+	branch = master
