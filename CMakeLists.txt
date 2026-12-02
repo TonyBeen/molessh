@@ -3,7 +3,7 @@ if(POLICY CMP0091)
     cmake_policy(SET CMP0091 NEW)
     set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
 endif()
-project(molessh VERSION 0.4.5 LANGUAGES C CXX)
+project(molessh VERSION 0.8.3 LANGUAGES C CXX)
 
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/3rd/libutp/libutp/CMakeLists.txt")
     message(FATAL_ERROR "This source snapshot does not include its third-party dependencies, including libutp. See README.md.")
