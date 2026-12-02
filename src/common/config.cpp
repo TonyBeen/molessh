@@ -253,7 +253,9 @@ void ApplyDaemonOption(DaemonConfig& config, const std::string& key, const std::
 }
 
 void ApplyClientOption(ClientConfig& config, const std::string& key, const std::string& val) {
-    if (key == "peer_id" || key == "peer") {
+    if (key == "node_id") {
+        config.nodeId = val;
+    } else if (key == "peer_id" || key == "peer") {
         config.peerId = val;
     } else if (key == "auth_token" || key == "token") {
         config.authToken = val;
@@ -752,6 +754,9 @@ bool ConfigManager::SaveClientConfig(const std::string& path, const ClientConfig
     }
 
     file << "# MoleSSH Client Configuration\n\n";
+    if (!config.nodeId.empty()) {
+        file << "node_id: \"" << YamlEscapeDoubleQuoted(config.nodeId) << "\"\n";
+    }
     if (!config.identityKeyPath.empty()) {
         file << "identity_key: \"" << YamlEscapeDoubleQuoted(config.identityKeyPath) << "\"\n";
     }

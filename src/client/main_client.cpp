@@ -607,14 +607,24 @@ int main(int argc, char* argv[]) {
     // Never output logs to console in connect / proxy mode to protect terminal stream!
     molessh::Logger::GetInstance().init(logDir, config.logLevel, false);
 
-    const std::string localPeerId = molessh::CryptoUtil::GenerateEphemeralClientPeerId();
     molessh::ActivitySignal activity;
-    auto transport = std::make_unique<molessh::TransportManager>(config, localPeerId);
+    std::unique_ptr<molessh::TransportManager> transport;
 
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
 
     if (app.got_subcommand(subProbe)) {
+        molessh::Ed25519KeyPair probeKey{};
+        if (!molessh::CryptoUtil::GenerateEd25519KeyPair(probeKey)) {
+            std::cerr << "[molessh] Failed to generate probe identity\n";
+            return 1;
+        }
+        const std::string localPeerId = molessh::CryptoUtil::GenerateEphemeralClientPeerId(config.nodeId, probeKey.publicKey);
+        if (localPeerId.empty()) {
+            std::cerr << "[molessh] Failed to generate client peer ID\n";
+            return 1;
+        }
+        transport = std::make_unique<molessh::TransportManager>(config, localPeerId);
         std::cout << "[molessh] Probing NAT server at " << config.natHost << ":" << config.natPort << "...\n";
         std::atomic<bool> probeDone{false};
 
@@ -706,6 +716,11 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        if (!hasIdentityKey && !molessh::CryptoUtil::GenerateEd25519KeyPair(identityKp)) {
+            std::cerr << "[molessh] Failed to generate ephemeral client identity\n";
+            return 1;
+        }
+
         if (requireSecureChannel && !hasIdentityKey) {
             std::cerr << "[molessh] Missing identity key '" << resolvedKeyPath
                       << "' required for encrypted PTY/auto or jump-host P2P authentication "
@@ -730,6 +745,12 @@ int main(int argc, char* argv[]) {
         targetPeerId = molessh::CryptoUtil::DerivePeerId(fullNodeId);
     }
 
+    const std::string localPeerId = molessh::CryptoUtil::GenerateEphemeralClientPeerId(config.nodeId, identityKp.publicKey);
+    if (localPeerId.empty()) {
+        std::cerr << "[molessh] Failed to generate client peer ID\n";
+        return 1;
+    }
+    transport = std::make_unique<molessh::TransportManager>(config, localPeerId);
     if (!transport->init(/*enableP2p=*/!isDirectMode)) {
         std::cerr << "[molessh] Failed to initialize transport manager\n";
         return 1;

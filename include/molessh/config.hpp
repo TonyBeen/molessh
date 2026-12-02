@@ -60,6 +60,7 @@ struct HostConfig {
 };
 
 struct ClientConfig : public CommonConfig {
+    std::string nodeId;  // Empty generates a random eight-character name per invocation.
     std::string peerId;
     ChannelMode mode{ChannelMode::kAuto};
     std::string targetHost{"127.0.0.1"};

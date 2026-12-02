@@ -218,19 +218,30 @@ void TestIdentityKeyPersistenceAndNodeIdDerivation() {
     REQUIRE((CryptoUtil::BuildFullNodeId("Ubuntu-" + upperOtherFp, kp.publicKey, false, mismatchOut)));
     REQUIRE((mismatchOut == "ubuntu-" + otherFp));
 
-    // Peer ID derivation (28 chars, deterministic)
+    // The server ID retains the node name and hashes the fingerprint independently.
     const std::string peer1 = CryptoUtil::DerivePeerId(fullMixedCase);
     const std::string peer2 = CryptoUtil::DerivePeerId("my-office-pc-" + fp);
     REQUIRE((peer1 == peer2));
-    REQUIRE((peer1.size() == 28));
-    REQUIRE((peer1.rfind("p-", 0) == 0));
+    REQUIRE(peer1.rfind("molesshd-my-office-pc-", 0) == 0);
+    REQUIRE(peer1.size() == std::string("molesshd-my-office-pc-").size() + 26);
+    REQUIRE(peer1.find(fp) == std::string::npos);
+    REQUIRE(CryptoUtil::DerivePeerId("invalid").empty());
+    REQUIRE(CryptoUtil::DerivePeerId("test-00000000000000000000000000") ==
+            "molesshd-test-7d5mqyjmyxtfv3xe2abphsggc4");
+    REQUIRE(CryptoUtil::DerivePeerId(std::string(32, 'a') + "-" + fp).size() == 68);
+    const auto otherName = CryptoUtil::DerivePeerId("other-" + fp);
+    REQUIRE(otherName.substr(otherName.size() - 26) == peer1.substr(peer1.size() - 26));
+    REQUIRE(CryptoUtil::DerivePeerId("my-office-pc-" + otherFp) != peer1);
 
-    // Ephemeral client peer_id (28 chars, unique)
-    const std::string cli1 = CryptoUtil::GenerateEphemeralClientPeerId();
-    const std::string cli2 = CryptoUtil::GenerateEphemeralClientPeerId();
-    REQUIRE((cli1.size() == 28 && cli1.rfind("c-", 0) == 0));
-    REQUIRE((cli2.size() == 28 && cli2.rfind("c-", 0) == 0));
+    // Ephemeral client peer_id includes an independent per-process suffix.
+    const std::string cli1 = CryptoUtil::GenerateEphemeralClientPeerId("client", kp.publicKey);
+    const std::string cli2 = CryptoUtil::GenerateEphemeralClientPeerId("client", kp.publicKey);
+    REQUIRE(cli1.rfind("molessh-client-", 0) == 0);
+    REQUIRE(cli1.find(peer1.substr(peer1.size() - 26)) != std::string::npos);
     REQUIRE((cli1 != cli2));
+    const auto randomClient = CryptoUtil::GenerateEphemeralClientPeerId("", kp.publicKey);
+    REQUIRE(randomClient.rfind("molessh-", 0) == 0);
+    REQUIRE(randomClient[16] == '-');
 }
 
 void TestJsonWrapperAndUint64String() {
@@ -337,6 +348,7 @@ void TestConfigManagerRoundTripAndKeyResolution() {
 
     // ClientConfig round-trip with identity_key, identity_keys, tracker_fallback_urls
     molessh::ClientConfig cli;
+    cli.nodeId = "my-client";
     cli.identityKeyPath = "~/.config/molessh/personal.key";
     cli.trackerUrl = "https://tracker.example.com";
     cli.trackerFallbackUrls = {"https://t2.example.com", "https://t3.example.com"};
@@ -361,6 +373,7 @@ void TestConfigManagerRoundTripAndKeyResolution() {
     molessh::ClientConfig loadedCli;
     REQUIRE((molessh::ConfigManager::LoadClientConfig(clientYaml, loadedCli)));
     REQUIRE((loadedCli.identityKeyPath == cli.identityKeyPath));
+    REQUIRE(loadedCli.nodeId == "my-client");
     REQUIRE((loadedCli.trackerUrl == cli.trackerUrl));
     REQUIRE((loadedCli.trackerFallbackUrls == cli.trackerFallbackUrls));
     REQUIRE((loadedCli.trackerCaPath == cli.trackerCaPath));

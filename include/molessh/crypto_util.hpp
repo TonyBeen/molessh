@@ -17,7 +17,6 @@ struct Ed25519KeyPair {
 class CryptoUtil {
 public:
     static constexpr size_t kNodeFingerprintLength = 26;
-    static constexpr size_t kPeerIdLength = 28;
     static constexpr size_t kMaxNodePrefixLength = 32;
     static constexpr std::string_view kIdentityKeyHeader = "molessh-ed25519-v1:";
 
@@ -67,7 +66,8 @@ public:
                                               bool trackerStrictMode, std::string& outFullNodeId,
                                               std::string* errOut = nullptr);
     [[nodiscard]] static std::string DerivePeerId(std::string_view fullNodeId);
-    [[nodiscard]] static std::string GenerateEphemeralClientPeerId();
+    [[nodiscard]] static std::string GenerateEphemeralClientPeerId(std::string_view nodeId,
+                                                                    const std::array<uint8_t, 32>& publicKey);
 
     // libtracker request canonical signing input ("libtracker/request/v1\0" || ...)
     [[nodiscard]] static std::vector<uint8_t> BuildTrackerRequestSignInput(

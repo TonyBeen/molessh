@@ -846,23 +846,32 @@ bool CryptoUtil::BuildFullNodeId(std::string_view input, const std::array<uint8_
 }
 
 std::string CryptoUtil::DerivePeerId(std::string_view fullNodeId) {
-    static constexpr std::string_view kDomain("molessh/peer-id/v1\0", 19);
+    if (fullNodeId.size() <= kNodeFingerprintLength ||
+        fullNodeId[fullNodeId.size() - kNodeFingerprintLength - 1] != '-' ||
+        !IsValidCrockfordBase32Fingerprint(fullNodeId.substr(fullNodeId.size() - kNodeFingerprintLength))) {
+        return {};
+    }
+    const size_t sep = fullNodeId.size() - kNodeFingerprintLength - 1;
+    const auto fingerprint = fullNodeId.substr(sep + 1);
+    static constexpr char kDomain[] = "molessh/peer-fingerprint/v1\0";
     std::vector<uint8_t> buf;
-    buf.reserve(kDomain.size() + fullNodeId.size());
-    buf.insert(buf.end(), reinterpret_cast<const uint8_t*>(kDomain.data()),
-               reinterpret_cast<const uint8_t*>(kDomain.data()) + kDomain.size());
-    buf.insert(buf.end(), reinterpret_cast<const uint8_t*>(fullNodeId.data()),
-               reinterpret_cast<const uint8_t*>(fullNodeId.data()) + fullNodeId.size());
+    buf.insert(buf.end(), kDomain, kDomain + sizeof(kDomain) - 1);
+    buf.insert(buf.end(), fingerprint.begin(), fingerprint.end());
     const auto digest = Sha256(buf.data(), buf.size());
-    return "p-" + CrockfordBase32EncodeLower(digest.data(), 16);
+    return "molesshd-" + std::string(fullNodeId.substr(0, sep)) + "-" + CrockfordBase32EncodeLower(digest.data(), 16);
 }
 
-std::string CryptoUtil::GenerateEphemeralClientPeerId() {
-    std::array<uint8_t, 16> randBytes{};
+std::string CryptoUtil::GenerateEphemeralClientPeerId(std::string_view nodeId,
+                                                       const std::array<uint8_t, 32>& publicKey) {
+    std::array<uint8_t, 13> randBytes{};
     if (!RandomBytes(randBytes.data(), randBytes.size())) {
         return "";
     }
-    return "c-" + CrockfordBase32EncodeLower(randBytes.data(), randBytes.size());
+    const std::string name = nodeId.empty() ? CrockfordBase32EncodeLower(randBytes.data(), 5)
+                                            : SanitizeNodePrefix(nodeId);
+    const std::string fullNodeId = name + "-" + DeriveNodeFingerprint(publicKey);
+    const std::string serverId = DerivePeerId(fullNodeId);
+    return "molessh-" + serverId.substr(9) + "-" + CrockfordBase32EncodeLower(randBytes.data() + 5, 8);
 }
 
 std::vector<uint8_t> CryptoUtil::BuildTrackerRequestSignInput(std::string_view method, std::string_view requestUri,
