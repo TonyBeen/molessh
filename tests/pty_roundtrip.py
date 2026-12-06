@@ -33,7 +33,7 @@ def read_until(fd, predicate, deadline, output):
 def run_once(client, peer, timeout):
     master, slave = pty.openpty()
     proc = subprocess.Popen(
-        [client, "connect", peer, "-m", "pty", "--no-upnp"],
+        [client, peer, "-m", "pty", "--no-upnp"],
         stdin=slave, stdout=slave, stderr=slave, close_fds=True,
     )
     os.close(slave)

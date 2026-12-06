@@ -21,6 +21,7 @@ public:
     virtual void stop() = 0;
     virtual void handleUtpData(const uint8_t* data, size_t length) = 0;
     virtual void handleInputEof() { stop(); }
+    [[nodiscard]] virtual bool canReadInput() const noexcept { return true; }
     [[nodiscard]] virtual bool isAlive() const noexcept = 0;
     virtual void setCloseCallback(CloseCallback cb) { (void)cb; }
 };

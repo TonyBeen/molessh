@@ -720,7 +720,7 @@ void TestLoopbackTcpSessionManagerEnforcement() {
         (void)::send(wakeTx, &wakeByte, 1, 0);
     };
 
-    // Case 1: Plaintext kPty rejected with kModeNotSupported
+    // Case 1: Plaintext kPty connection is closed
     {
         auto [cfd, sfd] = CreateLoopbackTcpPair();
         enqueueServerSocket(sfd);
@@ -734,13 +734,11 @@ void TestLoopbackTcpSessionManagerEnforcement() {
         REQUIRE((SendAllSocket(cfd, bytes.data(), bytes.size())));
 
         molessh::HandshakeResponse resp{};
-        REQUIRE((RecvHandshakeResponseSocket(cfd, resp)));
-        REQUIRE((resp.status == molessh::HandshakeStatus::kModeNotSupported));
-        REQUIRE((resp.message.find("encrypted") != std::string::npos));
+        REQUIRE_FALSE((RecvHandshakeResponseSocket(cfd, resp)));
         evutil_closesocket(cfd);
     }
 
-    // Case 2: Plaintext kAuto when SSH port is closed -> kModeNotSupported (NO PTY fallback!)
+    // Case 2: Plaintext kAuto connection is closed (no PTY fallback)
     {
         auto [cfd, sfd] = CreateLoopbackTcpPair();
         enqueueServerSocket(sfd);
@@ -754,33 +752,21 @@ void TestLoopbackTcpSessionManagerEnforcement() {
         REQUIRE((SendAllSocket(cfd, bytes.data(), bytes.size())));
 
         molessh::HandshakeResponse resp{};
-        REQUIRE((RecvHandshakeResponseSocket(cfd, resp)));
-        REQUIRE((resp.status == molessh::HandshakeStatus::kModeNotSupported));
+        REQUIRE_FALSE((RecvHandshakeResponseSocket(cfd, resp)));
         evutil_closesocket(cfd);
     }
 
-    // Case 3: Plaintext kSsh continues working cleanly over TCP bridge
+    // Case 3: Plaintext SSH cannot bypass a configured token.
     {
         auto [cfd, sfd] = CreateLoopbackTcpPair();
         enqueueServerSocket(sfd);
-
         molessh::HandshakeRequest req{};
         req.mode = molessh::ChannelMode::kSsh;
-        req.targetHost = "127.0.0.1";
         req.targetPort = echoPort;
         const auto bytes = req.serialize();
         REQUIRE((SendAllSocket(cfd, bytes.data(), bytes.size())));
-
         molessh::HandshakeResponse resp{};
-        REQUIRE((RecvHandshakeResponseSocket(cfd, resp)));
-        REQUIRE((resp.status == molessh::HandshakeStatus::kSuccess));
-        REQUIRE((resp.negotiatedMode == molessh::ChannelMode::kSsh));
-
-        const std::string sshProbe = "SSH-2.0-MOLE-TEST";
-        REQUIRE((SendAllSocket(cfd, reinterpret_cast<const uint8_t*>(sshProbe.data()), sshProbe.size())));
-        uint8_t echoed[64]{};
-        REQUIRE((RecvExactTimeout(cfd, echoed, sshProbe.size())));
-        REQUIRE((std::memcmp(echoed, sshProbe.data(), sshProbe.size()) == 0));
+        REQUIRE_FALSE((RecvHandshakeResponseSocket(cfd, resp)));
         evutil_closesocket(cfd);
     }
 

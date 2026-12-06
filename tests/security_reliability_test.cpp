@@ -371,28 +371,29 @@ void TestJumpHostSecurityEnforcement() {
         evutil_closesocket(tmp);
     }
 
-    // 3A. Default allowJumpHost=false blocks non-localSshPort & non-local host even over encrypted channel
+    // 3A. Ports other than localSshPort and non-local targets are denied.
     {
         molessh::DaemonConfig cfg{};
         cfg.localSshPort = fakeLocalSshPort;
         REQUIRE((!cfg.allowJumpHost));
         LoopHost host(cfg, kp);
 
-        // Non-SSH port on 127.0.0.1 over encrypted channel -> kTargetUnreachable
-        {
+        // Explicit loopback port other than localSshPort is rejected for both modes.
+        for (const auto mode : {molessh::ChannelMode::kSsh, molessh::ChannelMode::kAuto}) {
             auto [cfd, sfd] = CreateLoopbackTcpPair();
             host.enqueueSocket(sfd);
             auto enc = EstablishEncryptedClientOverSocket(cfd, kp);
             molessh::HandshakeRequest req{};
-            req.mode = molessh::ChannelMode::kSsh;
+            req.mode = mode;
             req.targetHost = "127.0.0.1";
             req.targetPort = echoPort;
+            req.authToken = "client-only-token";  // No daemon token: P2P does not reject it.
             const auto bytes = req.serialize();
             REQUIRE((enc->write(bytes.data(), bytes.size()) == UTP_STATUS_OK));
             molessh::HandshakeResponse resp{};
             std::vector<uint8_t> trailing;
             REQUIRE((ReadEncryptedHandshakeResponse(enc, resp, trailing)));
-            REQUIRE((resp.status == molessh::HandshakeStatus::kTargetUnreachable));
+            REQUIRE((resp.status == molessh::HandshakeStatus::kModeNotSupported));
             enc->close();
             evutil_closesocket(cfd);
         }
@@ -404,27 +405,51 @@ void TestJumpHostSecurityEnforcement() {
             auto enc = EstablishEncryptedClientOverSocket(cfd, kp);
             molessh::HandshakeRequest req{};
             req.mode = molessh::ChannelMode::kSsh;
-            req.targetHost = "127.0.0.2";
+            req.targetHost = "0.0.0.0";
             req.targetPort = fakeLocalSshPort;
             const auto bytes = req.serialize();
             REQUIRE((enc->write(bytes.data(), bytes.size()) == UTP_STATUS_OK));
             molessh::HandshakeResponse resp{};
             std::vector<uint8_t> trailing;
             REQUIRE((ReadEncryptedHandshakeResponse(enc, resp, trailing)));
-            REQUIRE((resp.status == molessh::HandshakeStatus::kTargetUnreachable));
+            REQUIRE((resp.status == molessh::HandshakeStatus::kModeNotSupported));
             enc->close();
             evutil_closesocket(cfd);
         }
     }
 
-    // 3B. allowJumpHost=true blocks plaintext jump host, permits encrypted jump host
+    // Both an unspecified port and the explicitly configured port are accepted.
+    {
+        molessh::DaemonConfig cfg{};
+        cfg.localSshPort = echoPort;
+        LoopHost host(cfg, kp);
+        for (const uint16_t requestedPort : {uint16_t{0}, echoPort}) {
+            auto [cfd, sfd] = CreateLoopbackTcpPair();
+            host.enqueueSocket(sfd);
+            auto enc = EstablishEncryptedClientOverSocket(cfd, kp);
+            molessh::HandshakeRequest req{};
+            req.mode = molessh::ChannelMode::kSsh;
+            req.targetPort = requestedPort;
+            const auto bytes = req.serialize();
+            REQUIRE(enc->write(bytes.data(), bytes.size()) == UTP_STATUS_OK);
+            molessh::HandshakeResponse resp{};
+            std::vector<uint8_t> trailing;
+            REQUIRE(ReadEncryptedHandshakeResponse(enc, resp, trailing));
+            REQUIRE(resp.status == molessh::HandshakeStatus::kSuccess);
+            REQUIRE(resp.message == "Connected to SSH target; port=" + std::to_string(echoPort));
+            enc->close();
+            evutil_closesocket(cfd);
+        }
+    }
+
+    // 3B. allowJumpHost=true does not enable legacy jump host requests.
     {
         molessh::DaemonConfig cfg{};
         cfg.localSshPort = fakeLocalSshPort;
         cfg.allowJumpHost = true;
         LoopHost host(cfg, kp);
 
-        // Plaintext jump host request -> kModeNotSupported
+        // Plaintext SSH to a local port is rejected even without a daemon token.
         {
             auto [cfd, sfd] = CreateLoopbackTcpPair();
             host.enqueueSocket(sfd);
@@ -435,38 +460,25 @@ void TestJumpHostSecurityEnforcement() {
             const auto bytes = req.serialize();
             REQUIRE((SendAllSocket(cfd, bytes.data(), bytes.size())));
             molessh::HandshakeResponse resp{};
-            REQUIRE((RecvHandshakeResponseSocket(cfd, resp)));
-            REQUIRE((resp.status == molessh::HandshakeStatus::kModeNotSupported));
+            REQUIRE_FALSE((RecvHandshakeResponseSocket(cfd, resp)));
             evutil_closesocket(cfd);
         }
 
-        // Encrypted authenticated jump host request -> kSuccess & echo works
+        // Even an encrypted request is rejected.
         {
             auto [cfd, sfd] = CreateLoopbackTcpPair();
             host.enqueueSocket(sfd);
             auto enc = EstablishEncryptedClientOverSocket(cfd, kp);
             molessh::HandshakeRequest req{};
             req.mode = molessh::ChannelMode::kSsh;
-            req.targetHost = "127.0.0.1";
+            req.targetHost = "0.0.0.0";
             req.targetPort = echoPort;
             const auto bytes = req.serialize();
             REQUIRE((enc->write(bytes.data(), bytes.size()) == UTP_STATUS_OK));
             molessh::HandshakeResponse resp{};
             std::vector<uint8_t> trailing;
             REQUIRE((ReadEncryptedHandshakeResponse(enc, resp, trailing)));
-            REQUIRE((resp.status == molessh::HandshakeStatus::kSuccess));
-            const std::string probe = "JUMP_ECHO_DATA";
-            REQUIRE((enc->write(probe.data(), probe.size()) == UTP_STATUS_OK));
-            std::string echoed(reinterpret_cast<const char*>(trailing.data()), trailing.size());
-            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (echoed.size() < probe.size() && std::chrono::steady_clock::now() < dl) {
-                uint8_t b[64];
-                size_t n = 0;
-                if (enc->read(b, sizeof(b), &n) == UTP_STATUS_OK && n > 0) {
-                    echoed.append(reinterpret_cast<const char*>(b), n);
-                }
-            }
-            REQUIRE((echoed == probe));
+            REQUIRE((resp.status == molessh::HandshakeStatus::kModeNotSupported));
             enc->close();
             evutil_closesocket(cfd);
         }
@@ -496,20 +508,27 @@ void TestAsyncTcpConnectAndAutoFallback() {
     cfg.defaultShell = "/bin/sh";
     LoopHost host(cfg, kp);
 
-    // 4A. kSsh against closed port reports async failure as kTargetUnreachable (NOT false kSuccess)
+    // 4A. Authenticated kSsh against a closed port reports an async failure.
     {
         auto [cfd, sfd] = CreateLoopbackTcpPair();
         host.enqueueSocket(sfd);
+        auto enc = EstablishEncryptedClientOverSocket(cfd, kp);
         molessh::HandshakeRequest req{};
         req.mode = molessh::ChannelMode::kSsh;
         req.targetHost = "127.0.0.1";
         req.targetPort = closedPort;
-        const auto bytes = req.serialize();
-        REQUIRE((SendAllSocket(cfd, bytes.data(), bytes.size())));
+        auto bytes = req.serialize();
+        REQUIRE((enc->write(bytes.data(), bytes.size()) == UTP_STATUS_OK));
         molessh::HandshakeResponse resp{};
-        REQUIRE((RecvHandshakeResponseSocket(cfd, resp)));
+        std::vector<uint8_t> trailing;
+        REQUIRE((ReadEncryptedHandshakeResponse(enc, resp, trailing)));
+        REQUIRE((resp.status == molessh::HandshakeStatus::kAuthFailed));
+        req.authToken = cfg.authToken;
+        bytes = req.serialize();
+        REQUIRE((enc->write(bytes.data(), bytes.size()) == UTP_STATUS_OK));
+        REQUIRE((ReadEncryptedHandshakeResponse(enc, resp, trailing)));
         REQUIRE((resp.status == molessh::HandshakeStatus::kTargetUnreachable));
-        evutil_closesocket(cfd);
+        enc->close();
     }
 
     // 4B. Encrypted kAuto against closed SSH port falls back cleanly to PTY and runs command

@@ -149,7 +149,7 @@ int main(int argc, char* argv[]) {
                    "Path to Fail2Ban auth audit log (default: <log_dir>/auth.log; 'none' to disable)");
     app.add_flag("--no-upnp", disableUpnp, "Disable UPnP port mapping");
     app.add_flag("-6,--ipv6", enableIpv6, "Enable IPv6");
-    app.add_option("--listen-host,--bind-host", bindHostOverride,
+    app.add_option("--listen-host", bindHostOverride,
                    "Local address for direct TCP listener (default: all interfaces)");
     auto* optListenPort =
         app.add_option("--listen-port", listenPortOverride, "Direct TCP listener port (default: 20022)");
@@ -237,8 +237,11 @@ int main(int argc, char* argv[]) {
             config.logLevel = molessh::LogLevel::kInfo;
     }
 
-    const std::string resolvedIdentityPath = molessh::ConfigManager::ExpandUserPath(
-        config.identityKeyPath.empty() ? molessh::ConfigManager::GetDefaultIdentityKeyFile() : config.identityKeyPath);
+    const std::string resolvedIdentityPath = !identityKeyOverride.empty()
+        ? molessh::ConfigManager::ExpandUserPath(identityKeyOverride)
+        : config.identityKeyPath.empty()
+            ? molessh::ConfigManager::GetDefaultIdentityKeyFile()
+            : molessh::ConfigManager::ResolveConfigPath(configPath, config.identityKeyPath);
 
     molessh::Ed25519KeyPair identityKp{};
     bool keyCreated = false;
@@ -290,8 +293,19 @@ int main(int argc, char* argv[]) {
         sessionManager->handleIncomingStream(stream);
     });
 
+    if (config.authToken.empty()) {
+        MOLE_LOG_WARN("DAEMON", "Direct TCP disabled: auth_token is not configured");
+    }
+    if (config.authToken.empty() && !p2pEnabled) {
+        std::cerr << "[molesshd] Cannot start: direct mode requires a non-empty auth_token and P2P is disabled.\n";
+        sessionManager.reset();
+        transport->stop();
+        return 1;
+    }
+
     std::string directErr;
-    if (!transport->startDirectListener(config.bindHost, config.listenPort, config.enableIpv6, &directErr)) {
+    if (!config.authToken.empty() &&
+        !transport->startDirectListener(config.bindHost, config.listenPort, config.enableIpv6, &directErr)) {
         std::cerr << "[molesshd] Failed to start direct TCP listener: " << directErr << "\n";
         sessionManager.reset();
         transport->stop();
@@ -299,7 +313,7 @@ int main(int argc, char* argv[]) {
     }
 
     const auto directEndpoints = transport->directBoundEndpoints();
-    std::string directSummary;
+    std::string directSummary = config.authToken.empty() ? "disabled (auth_token not configured)" : "";
     for (size_t i = 0; i < directEndpoints.size(); ++i) {
         if (i > 0) directSummary += ", ";
         directSummary += directEndpoints[i];
@@ -332,8 +346,7 @@ int main(int argc, char* argv[]) {
               << (auditLogger->isFileEnabled() ? auditLogger->filePath() : "disabled (main log only)") << "\n"
               << "========================================================\n";
     if (config.authToken.empty()) {
-        std::cout << "[molesshd] Note: auth_token is empty; direct PTY and direct jump-host access are disabled "
-                     "(local SSH still works).\n";
+        std::cout << "[molesshd] Note: direct TCP is disabled because auth_token is empty; P2P remains enabled.\n";
     }
 
     MOLE_LOG_INFO("DAEMON", "Starting molesshd (direct=", directSummary, ", p2p=", (p2pEnabled ? "on" : "off"),
@@ -440,6 +453,9 @@ int main(int argc, char* argv[]) {
     coordinator.reset();
     sessionManager.reset();
     transport->stop();
+    // DNS cancellation and resolver retirement use deferred libevent callbacks.
+    // Drain them after stopping transport events, while the event base is alive.
+    event_base_loop(transport->eventLoop()->loop(), EVLOOP_NONBLOCK);
     MOLE_LOG_INFO("DAEMON", "Daemon stopped cleanly");
 
     return exitCode.load();

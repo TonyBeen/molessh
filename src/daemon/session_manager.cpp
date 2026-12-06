@@ -5,6 +5,7 @@
 
 #include "molessh/logger.hpp"
 #include "molessh/pty_session.hpp"
+#include "molessh/forward_server.hpp"
 
 namespace molessh {
 
@@ -33,6 +34,10 @@ SessionManager::SessionManager(struct event_base* base, DaemonConfig config, Ed2
 SessionManager::~SessionManager() {
     while (!m_streams.empty()) {
         removeStream(m_streams.begin()->first);
+    }
+    if (m_forwardDns) {
+        m_forwardDns->retire();
+        m_forwardDns.reset();
     }
     crypto_wipe(m_identityKeyPair.seed.data(), m_identityKeyPair.seed.size());
     crypto_wipe(m_identityKeyPair.secretKey.data(), m_identityKeyPair.secretKey.size());
@@ -347,6 +352,9 @@ void SessionManager::processStreamRead(IMoleStream* streamKey) {
         if (ctx->phase == StreamPhase::kClosing) {
             break;
         }
+        if (ctx->phase == StreamPhase::kSessionActive && ctx->session && !ctx->session->canReadInput()) {
+            break;
+        }
 
         auto activeStream = ctx->activeStream;
         const utp_status_t status = activeStream->read(buffer, sizeof(buffer), &bytesRead);
@@ -425,16 +433,12 @@ void SessionManager::processStreamRead(IMoleStream* streamKey) {
                 }
                 if (b0 == static_cast<uint8_t>((kProtocolMagic >> 8) & 0xFF) &&
                     b1 == static_cast<uint8_t>(kProtocolMagic & 0xFF)) {
-                    if (ctx->isDirect) {
-                        MOLE_LOG_WARN("DAEMON", "Rejected plaintext preamble on direct connection stream id=",
-                                      ctx->streamId, " from ", ctx->remoteAddr);
-                        emitAuditFailure(ctx, "plaintext_rejected");
-                        recordDirectFailure(ctx->remoteAddr);
-                        removeStream(streamKey);
-                        return;
-                    }
-                    ctx->phase = StreamPhase::kAppHandshake;
-                    continue;
+                    MOLE_LOG_WARN("DAEMON", "Rejected plaintext preamble on stream id=", ctx->streamId,
+                                  " from ", ctx->remoteAddr);
+                    emitAuditFailure(ctx, "plaintext_rejected");
+                    if (ctx->isDirect) recordDirectFailure(ctx->remoteAddr);
+                    removeStream(streamKey);
+                    return;
                 }
                 MOLE_LOG_WARN("DAEMON", "Unknown protocol preamble on stream id=", ctx->streamId);
                 emitAuditFailure(ctx, "unknown_preamble");
@@ -571,6 +575,16 @@ MOLESSH_PROTECTED void SessionManager::handleHandshake(StreamContext* ctx, const
     auto stream = ctx->activeStream;
     IMoleStream* streamKey = ctx->rawStream.get();
 
+    // Direct clients use ephemeral identities, so a configured token is mandatory
+    // for every direct mode, including future protocol modes.
+    if (ctx->isDirect && m_config.authToken.empty()) {
+        emitAuditFailure(ctx, "direct_token_not_configured");
+        HandshakeResponse resp{HandshakeStatus::kModeNotSupported, req.mode,
+                               "Direct mode requires daemon auth_token to be configured"};
+        sendResponseAndClose(ctx, resp.serialize());
+        return;
+    }
+
     if (ctx->isDirect && !ctx->isEncrypted) {
         MOLE_LOG_WARN("DAEMON", "Rejected unencrypted direct request on stream id=", ctx->streamId);
         emitAuditFailure(ctx, "plaintext_rejected");
@@ -581,19 +595,79 @@ MOLESSH_PROTECTED void SessionManager::handleHandshake(StreamContext* ctx, const
         return;
     }
 
-    if (!ctx->isEncrypted && req.mode != ChannelMode::kSsh) {
-        MOLE_LOG_WARN("DAEMON", "Rejected unencrypted non-SSH request (mode=", static_cast<int>(req.mode),
+    if (!ctx->isEncrypted) {
+        MOLE_LOG_WARN("DAEMON", "Rejected unencrypted request (mode=", static_cast<int>(req.mode),
                       ") on stream id=", ctx->streamId);
         emitAuditFailure(ctx, "plaintext_rejected");
         HandshakeResponse resp{HandshakeStatus::kModeNotSupported, req.mode,
-                               "PTY/auto mode requires encrypted P2P channel"};
+                               "MoleSSH requires an authenticated encrypted channel"};
         sendResponseAndClose(ctx, resp.serialize());
         return;
     }
 
+    if (req.mode == ChannelMode::kMux) {
+        if (!m_config.allowJumpHost) {
+            emitAuditFailure(ctx, "forward_denied");
+            HandshakeResponse resp{HandshakeStatus::kModeNotSupported, req.mode, "TCP forwarding is disabled"};
+            sendResponseAndClose(ctx, resp.serialize());
+            return;
+        }
+        if (!m_config.authToken.empty() && !ConstantTimeEquals(req.authToken, m_config.authToken)) {
+            ++ctx->authFailures;
+            emitAuditFailure(ctx, "invalid_token");
+            if (ctx->isDirect) recordDirectFailure(ctx->remoteAddr);
+            HandshakeResponse resp{HandshakeStatus::kAuthFailed, req.mode, "Authentication failed: invalid token"};
+            const auto bytes = resp.serialize();
+            if (ctx->authFailures >= 3) sendResponseAndClose(ctx, bytes);
+            else if (!stream || stream->write(bytes.data(), bytes.size()) != UTP_STATUS_OK) removeStream(streamKey);
+            else scheduleKexTimer(ctx, kAppHandshakeTimeoutMs);
+            return;
+        }
+        ForwardAcl forwardAcl;
+        std::string aclError;
+        if (!forwardAcl.configure(m_config.forwardAllowNetworks, m_config.forwardAllowPorts, aclError)) {
+            MOLE_LOG_ERROR("DAEMON", "Invalid forwarding policy: ", aclError);
+            HandshakeResponse resp{HandshakeStatus::kModeNotSupported, req.mode, "Invalid forwarding policy"};
+            sendResponseAndClose(ctx, resp.serialize());
+            return;
+        }
+        if (!m_forwardDns && m_base != nullptr) {
+            m_forwardDns = ForwardDnsResolver::Create(m_base);
+        }
+        auto session = std::make_shared<ForwardServer>(m_base, stream,
+            [this, streamKey](Session*) { removeStream(streamKey); },
+            [this, streamKey](const std::string& target) {
+                auto it = m_streams.find(streamKey);
+                if (it != m_streams.end()) emitAuditAccepted(it->second.get(), "forward", target);
+            }, std::move(forwardAcl), [this, streamKey] { processStreamRead(streamKey); }, m_forwardDns);
+        if (!session->start()) {
+            HandshakeResponse resp{HandshakeStatus::kInternalError, req.mode, "Failed to initialize forwarding"};
+            sendResponseAndClose(ctx, resp.serialize());
+            return;
+        }
+        HandshakeResponse resp{HandshakeStatus::kSuccess, req.mode, "Forwarding ready"};
+        const auto bytes = resp.serialize();
+        if (!stream || stream->write(bytes.data(), bytes.size()) != UTP_STATUS_OK) {
+            session->stop();
+            removeStream(streamKey);
+            return;
+        }
+        auto current = m_streams.find(streamKey);
+        if (current == m_streams.end() || current->second.get() != ctx) {
+            session->stop();
+            return;
+        }
+        cancelKexTimer(ctx);
+        decrementPendingDirect(ctx);
+        ctx->phase = StreamPhase::kSessionActive;
+        ctx->session = session;
+        if (!extraData.empty()) session->handleUtpData(extraData.data(), extraData.size());
+        return;
+    }
+
     if (req.mode == ChannelMode::kSsh || req.mode == ChannelMode::kAuto) {
-        if (!req.authToken.empty() && !m_config.authToken.empty() &&
-            !ConstantTimeEquals(req.authToken, m_config.authToken)) {
+        if (!m_config.authToken.empty() &&
+            (!ctx->isEncrypted || !ConstantTimeEquals(req.authToken, m_config.authToken))) {
             ctx->authFailures++;
             emitAuditFailure(ctx, "invalid_token");
             if (ctx->isDirect) {
@@ -619,61 +693,24 @@ MOLESSH_PROTECTED void SessionManager::handleHandshake(StreamContext* ctx, const
         const bool isLocalHost =
             req.targetHost.empty() || req.targetHost == "127.0.0.1" || req.targetHost == "localhost";
         const uint16_t effectivePort = (req.targetPort == 0) ? m_config.localSshPort : req.targetPort;
-        const bool isLocalSshTarget = isLocalHost && (effectivePort == m_config.localSshPort);
-        const std::string connectHost = isLocalHost ? "127.0.0.1" : req.targetHost;
-
-        if (!isLocalSshTarget) {
-            if (!m_config.allowJumpHost) {
-                MOLE_LOG_WARN("DAEMON", "Jump host or non-SSH port access rejected for target: ",
-                              connectHost, ":", effectivePort);
-                emitAuditFailure(ctx, "jump_host_denied");
-                HandshakeResponse resp{HandshakeStatus::kTargetUnreachable, ChannelMode::kSsh,
-                                       "Jump host or non-SSH port access disabled on daemon"};
-                sendResponseAndClose(ctx, resp.serialize());
-                return;
-            }
-            if (!ctx->isEncrypted) {
-                MOLE_LOG_WARN("DAEMON", "Rejected unencrypted jump host request for target: ",
-                              connectHost, ":", effectivePort);
-                emitAuditFailure(ctx, "plaintext_rejected");
-                HandshakeResponse resp{HandshakeStatus::kModeNotSupported, ChannelMode::kSsh,
-                                       "Jump host access requires authenticated encrypted P2P channel"};
-                sendResponseAndClose(ctx, resp.serialize());
-                return;
-            }
-            if (ctx->isDirect) {
-                if (m_config.authToken.empty()) {
-                    MOLE_LOG_WARN("DAEMON", "Rejected direct jump host request for ", connectHost, ":",
-                                  effectivePort, ": daemon auth_token is not configured");
-                    emitAuditFailure(ctx, "jump_host_denied");
-                    HandshakeResponse resp{HandshakeStatus::kModeNotSupported, req.mode,
-                                           "Direct jump host access requires daemon auth_token to be configured"};
-                    sendResponseAndClose(ctx, resp.serialize());
-                    return;
-                }
-                if (!ConstantTimeEquals(req.authToken, m_config.authToken)) {
-                    ctx->authFailures++;
-                    emitAuditFailure(ctx, "invalid_token");
-                    recordDirectFailure(ctx->remoteAddr);
-                    MOLE_LOG_WARN("DAEMON", "Direct jump host auth failed for stream id=", ctx->streamId,
-                                  " (remote=", ctx->remoteAddr, ", target=", connectHost, ":", effectivePort,
-                                  "): invalid or missing token (attempt ", ctx->authFailures, "/3)");
-                    HandshakeResponse resp{HandshakeStatus::kAuthFailed, req.mode,
-                                           "Direct jump host access requires valid auth_token"};
-                    auto frame = resp.serialize();
-                    if (ctx->authFailures >= 3) {
-                        sendResponseAndClose(ctx, frame);
-                    } else {
-                        if (stream != nullptr) {
-                            stream->write(frame.data(), frame.size());
-                        }
-                        ctx->phase = StreamPhase::kAppHandshake;
-                        scheduleKexTimer(ctx, kAppHandshakeTimeoutMs);
-                    }
-                    return;
-                }
-            }
+        if (!isLocalHost) {
+            MOLE_LOG_WARN("DAEMON", "Rejected unsupported remote target on stream id=", ctx->streamId);
+            emitAuditFailure(ctx, "jump_host_denied");
+            HandshakeResponse resp{HandshakeStatus::kModeNotSupported, ChannelMode::kSsh,
+                                   "Remote jump-host targets are no longer supported"};
+            sendResponseAndClose(ctx, resp.serialize());
+            return;
         }
+        if (effectivePort != m_config.localSshPort) {
+            MOLE_LOG_WARN("DAEMON", "Rejected SSH port outside local_ssh_port on stream id=", ctx->streamId,
+                          ", requested=", effectivePort);
+            emitAuditFailure(ctx, "ssh_port_denied");
+            HandshakeResponse resp{HandshakeStatus::kModeNotSupported, ChannelMode::kSsh,
+                                   "Requested port does not match daemon local_ssh_port"};
+            sendResponseAndClose(ctx, resp.serialize());
+            return;
+        }
+        const std::string connectHost = "127.0.0.1";
 
         ctx->phase = StreamPhase::kConnectingTcp;
         ctx->pendingHandshakeReq = req;
@@ -719,7 +756,10 @@ void SessionManager::onTcpConnectResult(IMoleStream* streamKey, bool connected, 
         emitAuditAccepted(ctx, "ssh", ctx->pendingTargetEndpoint, localBridge);
         ctx->pendingTargetEndpoint.clear();
         MOLE_LOG_INFO("DAEMON", "Negotiated SSH/TCP bridge mode for stream id=", ctx->streamId);
-        HandshakeResponse resp{HandshakeStatus::kSuccess, ChannelMode::kSsh, "Connected to SSH target"};
+        const uint16_t targetPort = ctx->pendingHandshakeReq.targetPort == 0
+                                        ? m_config.localSshPort : ctx->pendingHandshakeReq.targetPort;
+        HandshakeResponse resp{HandshakeStatus::kSuccess, ChannelMode::kSsh,
+                               HandshakeResponse::SshPortMessage(targetPort)};
         auto frame = resp.serialize();
         if (ctx->activeStream != nullptr) {
             ctx->activeStream->write(frame.data(), frame.size());

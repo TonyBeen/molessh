@@ -698,6 +698,8 @@ bool TransportManager::init(bool enableP2p) {
     m_utpOptions.peer_id = m_localPeerId.c_str();
     m_utpOptions.log_sink = OnUtpLog;
     m_utpOptions.log_level = UTP_LOG_LEVEL_INFO;
+    // Middleboxes can clear DF and fragment probes, falsely confirming a larger MTU.
+    m_utpOptions.enable_dplpmtud = false;
     m_utpOptions.initial_max_streams_bidi = 100;
     m_utpOptions.initial_max_data = 16 * 1024 * 1024;
     m_utpOptions.initial_max_stream_data_bidi_local = 4 * 1024 * 1024;

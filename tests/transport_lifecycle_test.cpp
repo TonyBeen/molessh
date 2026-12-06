@@ -198,7 +198,7 @@ void TestDualStackUtpContexts() {
 void TestUpnpPublicIpv4Validation() {
     REQUIRE((molessh::UpnpManager::IsPublicIpv4("1.1.1.1")));
     REQUIRE((molessh::UpnpManager::IsPublicIpv4("8.8.8.8")));
-    REQUIRE((molessh::UpnpManager::IsPublicIpv4("8.8.4.4")));
+    REQUIRE((molessh::UpnpManager::IsPublicIpv4("82.157.8.46")));
 
     // Private, CGNAT, loopback, link-local, multicast, unspecified
     REQUIRE((!molessh::UpnpManager::IsPublicIpv4("10.0.0.1")));

@@ -328,8 +328,8 @@ void TestConfigManagerRoundTripAndKeyResolution() {
     std::error_code ec;
     fs::create_directories(tmpDir, ec);
 
-    // The public source has no built-in Tracker URL.
-    const std::string defaultTracker;
+    // The default is shared by client and daemon; an explicit empty URL disables it.
+    const std::string defaultTracker = molessh::DefaultTrackerUrl();
     REQUIRE(molessh::ClientConfig{}.trackerUrl == defaultTracker);
     REQUIRE(molessh::DaemonConfig{}.trackerUrl == defaultTracker);
     molessh::ClientConfig disabledClient;
@@ -474,6 +474,19 @@ TEST_CASE("TestJsonWrapperAndUint64String", "[regression]") {
 
 TEST_CASE("TestConfigManagerRoundTripAndKeyResolution", "[regression]") {
     TestConfigManagerRoundTripAndKeyResolution();
+}
+
+TEST_CASE("Identity key paths resolve relative to the configuration file", "[config]") {
+    namespace fs = std::filesystem;
+    const auto config = fs::temp_directory_path() / "molessh-config-path" / "config.yaml";
+    const auto expected = (config.parent_path() / "keys" / "identity.key").lexically_normal();
+    REQUIRE(fs::path(molessh::ConfigManager::ResolveConfigPath(config.string(), "keys/identity.key")) == expected);
+    REQUIRE(fs::path(molessh::ConfigManager::ResolveConfigPath(config.string(), "./keys/../identity.key")) ==
+            config.parent_path() / "identity.key");
+    REQUIRE(molessh::ConfigManager::ResolveConfigPath(config.string(), "~/identity.key") ==
+            molessh::ConfigManager::ExpandUserPath("~/identity.key"));
+    REQUIRE(molessh::ConfigManager::ResolveConfigPath(config.string(), expected.string()) == expected.string());
+    REQUIRE(molessh::ConfigManager::ResolveConfigPath(config.string(), "").empty());
 }
 
 TEST_CASE("transport preference configuration round trip", "[regression]") {

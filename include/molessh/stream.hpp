@@ -58,7 +58,6 @@ public:
         : m_stream(stream), m_remoteAddr(std::move(remoteAddr)), m_remotePort(remotePort) {
         if (m_stream != nullptr) {
             utp_stream_set_on_readable(m_stream, &UtpStreamWrapper::OnUtpReadable, this);
-            utp_stream_set_on_writable(m_stream, &UtpStreamWrapper::OnUtpWritable, this);
             utp_stream_set_on_closed(m_stream, &UtpStreamWrapper::OnUtpClosed, this);
         }
     }
@@ -85,7 +84,11 @@ public:
 
     utp_status_t write(const void* data, size_t length) override {
         if (m_stream == nullptr || m_closed) return UTP_STATUS_CLOSED;
-        return utp_stream_write(m_stream, data, length);
+        const auto status = utp_stream_write(m_stream, data, length);
+        if (status == UTP_STATUS_WOULD_BLOCK && m_stream != nullptr && !m_closed) {
+            utp_stream_set_on_writable(m_stream, &UtpStreamWrapper::OnUtpWritable, this);
+        }
+        return status;
     }
 
     void setOnReadable(std::function<void()> cb) override { m_onReadable = std::move(cb); }
@@ -125,8 +128,10 @@ private:
             cb();
         }
     }
-    static void OnUtpWritable(utp_stream_t*, void* ctx) {
+    static void OnUtpWritable(utp_stream_t* stream, void* ctx) {
         auto* self = static_cast<UtpStreamWrapper*>(ctx);
+        // 可写通知是持续触发的，仅在写入阻塞后等待一次，避免空闲时反复唤醒。
+        utp_stream_set_on_writable(stream, nullptr, nullptr);
         if (self != nullptr && self->m_onWritable) {
             auto cb = self->m_onWritable;
             cb();

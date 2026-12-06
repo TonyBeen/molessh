@@ -21,6 +21,7 @@
 
 namespace molessh {
 
+class ForwardDnsResolver;
 class SessionManager;
 
 enum class StreamPhase {
@@ -105,6 +106,7 @@ private:
     Ed25519KeyPair m_identityKeyPair;
     PeerKeyVerifier m_peerVerifier;
     std::shared_ptr<AuthAuditLogger> m_auditLogger;
+    std::shared_ptr<ForwardDnsResolver> m_forwardDns;
     size_t m_pendingDirectHandshakes{0};
     size_t m_maxPendingDirectHandshakes{64};
     size_t m_maxPendingDirectPerIp{4};

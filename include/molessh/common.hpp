@@ -62,9 +62,10 @@ inline constexpr uint16_t kDefaultSshPort = 22;
 // Operating Modes requested during handshake
 enum class ChannelMode : uint8_t {
     kAuto = 0x00,   // Auto negotiate (try SSH then PTY)
-    kSsh = 0x01,    // Direct TCP bridge to local SSH or jump host
+    kSsh = 0x01,    // TCP bridge to the daemon host SSH service
     kPty = 0x02,    // Remote PTY shell
-    kCustom = 0x03  // Custom raw stream
+    kCustom = 0x03, // Custom raw stream
+    kMux = 0x04     // Authenticated local TCP forwarding
 };
 
 // Handshake response status codes

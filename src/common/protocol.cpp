@@ -154,6 +154,30 @@ bool HandshakeRequest::Deserialize(const uint8_t* data, size_t length, Handshake
     return Parse(data, length, outRequest, outConsumed) == ProtocolParseStatus::kOk;
 }
 
+namespace {
+constexpr char kSshPortPrefix[] = "Connected to SSH target; port=";
+}
+
+std::string HandshakeResponse::SshPortMessage(uint16_t port) {
+    return std::string(kSshPortPrefix) + std::to_string(port);
+}
+
+bool HandshakeResponse::sshPort(uint16_t& outPort) const {
+    const std::string prefix(kSshPortPrefix);
+    if (status != HandshakeStatus::kSuccess || negotiatedMode != ChannelMode::kSsh ||
+        message.compare(0, prefix.size(), prefix) != 0) return false;
+    const auto digits = message.substr(prefix.size());
+    if (digits.empty() || digits.size() > 5) return false;
+    uint32_t value = 0;
+    for (unsigned char c : digits) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + (c - '0');
+    }
+    if (value == 0 || value > 65535) return false;
+    outPort = static_cast<uint16_t>(value);
+    return true;
+}
+
 std::vector<uint8_t> HandshakeResponse::serialize() const {
     const uint16_t payloadLen = static_cast<uint16_t>(message.size());
     std::vector<uint8_t> buf(8 + payloadLen);

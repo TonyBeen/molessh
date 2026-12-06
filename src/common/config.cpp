@@ -1,4 +1,5 @@
 #include "molessh/config.hpp"
+#include "molessh/forward_acl.hpp"
 
 #include <c4core.hpp>
 #include <sys/stat.h>
@@ -267,10 +268,6 @@ void ApplyClientOption(ClientConfig& config, const std::string& key, const std::
         config.sshPassword = val;
     } else if (key == "download_dir" || key == "zmodem_download_dir") {
         config.downloadDir = Trim(val);
-    } else if (key == "target_host" || key == "host") {
-        config.targetHost = val;
-    } else if (key == "target_port" || key == "port") {
-        config.targetPort = AsUint16(val, config.targetPort);
     } else if (key == "mode") {
         if (val == "ssh") {
             config.mode = ChannelMode::kSsh;
@@ -431,10 +428,6 @@ void ParseHostsMap(yaml_document_t* doc, yaml_node_t* mapNode, std::unordered_ma
                     hc.authToken = sv;
                 } else if (sk == "identity_key") {
                     hc.identityKey = sv;
-                } else if (sk == "target_host" || sk == "host") {
-                    hc.targetHost = sv;
-                } else if (sk == "target_port" || sk == "port") {
-                    hc.targetPort = AsUint16(sv, hc.targetPort);
                 } else if (sk == "mode") {
                     hc.mode = sv;
                 }
@@ -576,6 +569,16 @@ std::string ConfigManager::ExpandUserPath(const std::string& path) {
     return homeDir + path.substr(1);
 }
 
+std::string ConfigManager::ResolveConfigPath(const std::string& configPath, const std::string& path) {
+    if (path.empty() || path[0] == '~') return ExpandUserPath(path);
+    const auto value = PathFromUtf8(path);
+    if (value.is_absolute()) return path;
+    std::error_code ec;
+    const auto absoluteConfig = std::filesystem::absolute(PathFromUtf8(configPath), ec);
+    if (ec) return path;
+    return PathToUtf8((absoluteConfig.parent_path() / value).lexically_normal());
+}
+
 std::string ConfigManager::GenerateRandomNodeId() {
     const std::string hex = CryptoUtil::RandomHex(6);
     if (hex.empty()) {
@@ -609,6 +612,18 @@ std::string ConfigManager::GenerateRandomToken(size_t length) {
 }
 
 bool ConfigManager::LoadDaemonConfig(const std::string& path, DaemonConfig& outConfig) {
+    bool validForwardConfig = true;
+    auto applyForwardList = [&](yaml_document_t* doc, const std::string& key, yaml_node_t* node) {
+        if (key != "forward_allow_networks" && key != "forward_allow_ports") return false;
+        if (!node || node->type != YAML_SEQUENCE_NODE) { validForwardConfig = false; return true; }
+        auto items = NodeSequence(doc, node);
+        size_t count = 0;
+        for (auto* item = node->data.sequence.items.start; item != node->data.sequence.items.top; ++item) ++count;
+        if (items.size() != count) validForwardConfig = false;
+        if (key == "forward_allow_networks") outConfig.forwardAllowNetworks = std::move(items);
+        else outConfig.forwardAllowPorts = std::move(items);
+        return true;
+    };
     bool parsed = ParseYamlDocument(path, [&](yaml_document_t* doc, yaml_node_t* root) {
         if (root->type != YAML_MAPPING_NODE) {
             return;
@@ -622,7 +637,9 @@ bool ConfigManager::LoadDaemonConfig(const std::string& path, DaemonConfig& outC
             }
             std::string key = NodeScalar(keyNode);
 
-            if (valNode->type == YAML_MAPPING_NODE) {
+            if (applyForwardList(doc, key, valNode)) {
+                continue;
+            } else if (valNode->type == YAML_MAPPING_NODE) {
                 for (yaml_node_pair_t* subPair = valNode->data.mapping.pairs.start;
                      subPair < valNode->data.mapping.pairs.top; ++subPair) {
                     yaml_node_t* subKeyNode = yaml_document_get_node(doc, subPair->key);
@@ -631,7 +648,9 @@ bool ConfigManager::LoadDaemonConfig(const std::string& path, DaemonConfig& outC
                         continue;
                     }
                     std::string subKey = NodeScalar(subKeyNode);
-                    if (subValNode->type == YAML_SEQUENCE_NODE) {
+                    if (applyForwardList(doc, subKey, subValNode)) {
+                        continue;
+                    } else if (subValNode->type == YAML_SEQUENCE_NODE) {
                         ApplyCommonSequenceOption(outConfig, subKey, NodeSequence(doc, subValNode));
                     } else if (subValNode->type == YAML_SCALAR_NODE) {
                         ApplyDaemonOption(outConfig, subKey, NodeScalar(subValNode));
@@ -645,7 +664,10 @@ bool ConfigManager::LoadDaemonConfig(const std::string& path, DaemonConfig& outC
         }
     });
 
-    if (!parsed || static_cast<uint8_t>(outConfig.transport) == 255 || outConfig.tcpTimeoutMs == 0 ||
+    ForwardAcl forwardAcl;
+    std::string forwardError;
+    if (!parsed || !validForwardConfig || !forwardAcl.configure(outConfig.forwardAllowNetworks, outConfig.forwardAllowPorts, forwardError) ||
+        static_cast<uint8_t>(outConfig.transport) == 255 || outConfig.tcpTimeoutMs == 0 ||
         outConfig.upnpLeaseSeconds < 10 || outConfig.upnpLeaseSeconds > 86400 ||
         outConfig.upnpCheckIntervalSeconds == 0 || outConfig.upnpCheckIntervalSeconds > outConfig.upnpLeaseSeconds / 2) {
         return false;
@@ -678,6 +700,13 @@ bool ConfigManager::SaveDaemonConfig(const std::string& path, const DaemonConfig
     }
     file << "  local_ssh_port: " << config.localSshPort << "\n";
     file << "  allow_jump_host: " << (config.allowJumpHost ? "true" : "false") << "\n";
+    for (const auto& pair : {std::make_pair("forward_allow_networks", &config.forwardAllowNetworks),
+                             std::make_pair("forward_allow_ports", &config.forwardAllowPorts)}) {
+        if (!pair.second->empty()) {
+            file << "  " << pair.first << ":\n";
+            for (const auto& value : *pair.second) file << "    - \"" << YamlEscapeDoubleQuoted(value) << "\"\n";
+        }
+    }
     file << "  default_shell: \"" << YamlEscapeDoubleQuoted(config.defaultShell) << "\"\n\n";
 
     WriteCommonNetworkConfig(file, config, /*isDaemon=*/true, config.p2pEnabled, config.listenPort);
@@ -775,8 +804,6 @@ bool ConfigManager::SaveClientConfig(const std::string& path, const ClientConfig
     if (!config.downloadDir.empty()) {
         file << "download_dir: \"" << YamlEscapeDoubleQuoted(config.downloadDir) << "\"\n";
     }
-    file << "target_host: \"" << YamlEscapeDoubleQuoted(config.targetHost) << "\"\n";
-    file << "target_port: " << config.targetPort << "\n\n";
 
     WriteCommonNetworkConfig(file, config, /*isDaemon=*/false);
 
@@ -788,7 +815,7 @@ bool ConfigManager::SaveClientConfig(const std::string& path, const ClientConfig
         for (const auto& [name, hc] : config.hosts) {
             const bool onlyAddr = !hc.address.empty() && hc.nodeId.empty() && hc.user.empty() &&
                                   hc.sshKeyPath.empty() && hc.authToken.empty() && hc.identityKey.empty() &&
-                                  hc.targetHost.empty() && hc.targetPort == 0 && hc.mode.empty() && hc.transport.empty();
+                                  hc.mode.empty() && hc.transport.empty();
             if (onlyAddr) {
                 file << "  \"" << YamlEscapeDoubleQuoted(name) << "\": \"" << YamlEscapeDoubleQuoted(hc.address)
                      << "\"\n";
@@ -812,12 +839,6 @@ bool ConfigManager::SaveClientConfig(const std::string& path, const ClientConfig
                 }
                 if (!hc.identityKey.empty()) {
                     file << "    identity_key: \"" << YamlEscapeDoubleQuoted(hc.identityKey) << "\"\n";
-                }
-                if (!hc.targetHost.empty()) {
-                    file << "    target_host: \"" << YamlEscapeDoubleQuoted(hc.targetHost) << "\"\n";
-                }
-                if (hc.targetPort != 0) {
-                    file << "    target_port: " << hc.targetPort << "\n";
                 }
                 if (!hc.mode.empty()) {
                     file << "    mode: \"" << YamlEscapeDoubleQuoted(hc.mode) << "\"\n";

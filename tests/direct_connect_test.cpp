@@ -43,6 +43,8 @@
 #include "molessh/secure_stream.hpp"
 #include "molessh/transport.hpp"
 #include "session_manager.hpp"
+#include "molessh/mux_session.hpp"
+#include "molessh/forward_client.hpp"
 
 namespace {
 
@@ -112,7 +114,7 @@ void TestConfigDefaultsAndHostsYaml() {
     fs::remove_all(tmpDir, ec);
     fs::create_directories(tmpDir, ec);
 
-    // 1. Public source has no built-in Tracker/NTRS/NAT hosts.
+    // 1. Daemon defaults & hiding built-in NTRS/NAT defaults
     molessh::DaemonConfig defDmn;
     REQUIRE(defDmn.trackerUrl.empty());
     REQUIRE(molessh::ClientConfig{}.trackerUrl == defDmn.trackerUrl);
@@ -173,6 +175,8 @@ void TestConfigDefaultsAndHostsYaml() {
     customDmn.ntrsPort = 16600;
     customDmn.natHost = "custom-nat.internal";
     customDmn.natPort = 17800;
+    customDmn.forwardAllowNetworks = {"127.0.0.1", "192.168.3.0/24", "::1/128"};
+    customDmn.forwardAllowPorts = {"22", "8000-9000"};
     const std::string customDmnYaml = (tmpDir / "daemon_custom.yaml").string();
     REQUIRE((molessh::ConfigManager::SaveDaemonConfig(customDmnYaml, customDmn)));
     const std::string customDumped = ReadWholeFile(customDmnYaml);
@@ -186,6 +190,16 @@ void TestConfigDefaultsAndHostsYaml() {
     REQUIRE((loadedCustomDmn.ntrsPort == 16600));
     REQUIRE((loadedCustomDmn.natHost == "custom-nat.internal"));
     REQUIRE((loadedCustomDmn.natPort == 17800));
+    REQUIRE(loadedCustomDmn.forwardAllowNetworks == customDmn.forwardAllowNetworks);
+    REQUIRE(loadedCustomDmn.forwardAllowPorts == customDmn.forwardAllowPorts);
+    {
+        const std::string invalidYaml = (tmpDir / "invalid_forward.yaml").string();
+        std::ofstream out(invalidYaml);
+        out << "daemon:\n  forward_allow_networks: [\"192.168.3.0/33\"]\n  forward_allow_ports: [\"22\"]\n";
+        out.close();
+        molessh::DaemonConfig invalid;
+        REQUIRE_FALSE(molessh::ConfigManager::LoadDaemonConfig(invalidYaml, invalid));
+    }
 
     // 2b. Legacy config with bind_port: 0 keeps ephemeral UDP bindPort=0 while defaulting direct TCP listenPort=20022
     {
@@ -214,8 +228,6 @@ void TestConfigDefaultsAndHostsYaml() {
     hFull.user = "alice";
     hFull.sshKeyPath = "~/.ssh/id_rsa";
     hFull.authToken = "prod-tok";
-    hFull.targetHost = "127.0.0.1";
-    hFull.targetPort = 2222;
     hFull.mode = "ssh";
     cli.hosts["prod-web"] = hFull;
 
@@ -235,7 +247,7 @@ void TestConfigDefaultsAndHostsYaml() {
     REQUIRE((dbs != nullptr && dbs->address == "db.example.com"));
     const auto* prod = loadedCli.findHost("prod-web");
     REQUIRE((prod != nullptr && prod->address == "203.0.113.5:20022" && prod->user == "alice" &&
-           prod->sshKeyPath == "~/.ssh/id_rsa" && prod->authToken == "prod-tok" && prod->targetPort == 2222 &&
+           prod->sshKeyPath == "~/.ssh/id_rsa" && prod->authToken == "prod-tok" &&
            prod->mode == "ssh"));
     REQUIRE((loadedCli.resolvePeer("office-mac") == "my-mac"));
     REQUIRE((loadedCli.resolveToken("prod-web", "prod-web") == "prod-tok"));
@@ -630,6 +642,27 @@ void TestDirectLoopbackEndToEndAndSecurity() {
 
     std::thread daemonThread([&]() { daemonMgr.run(); });
 
+    // Forwarding must remain disabled when allow_jump_host is false.
+    {
+        molessh::ClientConfig cCfg;
+        cCfg.enableIpv6 = false;
+        molessh::TransportManager cMgr(cCfg, "forward-denied");
+        molessh::ActivitySignal sig;
+        std::atomic<bool> closed{false};
+        std::thread cLoop;
+        std::array<uint8_t, 32> seenPub{};
+        auto stream = OpenDirectMencClient(cMgr, cLoop, directPort, clientKp, sig, closed, seenPub);
+        molessh::HandshakeRequest req{};
+        req.mode = molessh::ChannelMode::kMux;
+        req.authToken = dCfg.authToken;
+        std::vector<uint8_t> trailing;
+        const auto response = SendHandshakeAndReadResponse(cMgr, stream, req, sig, trailing);
+        REQUIRE(response.status == molessh::HandshakeStatus::kModeNotSupported);
+        cMgr.invoke([&]() { cMgr.breakLoop(); });
+        cLoop.join();
+        cMgr.stop();
+    }
+
     // 1. Plaintext 0x4D53 request on direct port MUST be rejected immediately
     {
         molessh::ClientConfig cCfg;
@@ -669,7 +702,7 @@ void TestDirectLoopbackEndToEndAndSecurity() {
         cMgr.stop();
     }
 
-    // 2. Different client Ed25519 key + MENC + kSsh with EMPTY token -> succeeds + echoes data
+    // 2. A configured token is mandatory for SSH; a correct retry succeeds and echoes data
     {
         molessh::ClientConfig cCfg;
         cCfg.enableIpv6 = false;
@@ -688,8 +721,12 @@ void TestDirectLoopbackEndToEndAndSecurity() {
         req.targetPort = 0;
         req.authToken = "";
         std::vector<uint8_t> trailing;
+        const auto missingResp = SendHandshakeAndReadResponse(cMgr, stream, req, sig, trailing);
+        REQUIRE((missingResp.status == molessh::HandshakeStatus::kAuthFailed));
+        req.authToken = dCfg.authToken;
         const auto resp = SendHandshakeAndReadResponse(cMgr, stream, req, sig, trailing);
         REQUIRE((resp.status == molessh::HandshakeStatus::kSuccess));
+        REQUIRE((resp.message == "Connected to SSH target; port=" + std::to_string(echo.port)));
 
         const std::string ping = "SSH-2.0-MoleDirectTest\r\n";
         REQUIRE((cMgr.invoke([&]() { return stream->write(ping.data(), ping.size()); }) == UTP_STATUS_OK));
@@ -900,7 +937,7 @@ void TestDirectJumpHostAndEmptyTokenPolicy() {
     REQUIRE((molessh::CryptoUtil::GenerateEd25519KeyPair(daemonKp)));
     REQUIRE((molessh::CryptoUtil::GenerateEd25519KeyPair(clientKp)));
 
-    // Part A: allowJumpHost = true with configured authToken -> jump host MUST reject empty token and accept matching token
+    // Part A: remote targets remain rejected even with allowJumpHost and a valid token.
     {
         molessh::DaemonConfig dCfg;
         dCfg.bindHost = "127.0.0.1";
@@ -932,7 +969,7 @@ void TestDirectJumpHostAndEmptyTokenPolicy() {
 
         molessh::HandshakeRequest jumpNoTok{};
         jumpNoTok.mode = molessh::ChannelMode::kSsh;
-        jumpNoTok.targetHost = "127.0.0.1";
+        jumpNoTok.targetHost = "0.0.0.0";
         jumpNoTok.targetPort = jumpEcho.port;
         jumpNoTok.authToken = "";
         std::vector<uint8_t> trailing;
@@ -942,23 +979,7 @@ void TestDirectJumpHostAndEmptyTokenPolicy() {
         molessh::HandshakeRequest jumpOk = jumpNoTok;
         jumpOk.authToken = dCfg.authToken;
         const auto r2 = SendHandshakeAndReadResponse(cMgr, stream, jumpOk, sig, trailing);
-        REQUIRE((r2.status == molessh::HandshakeStatus::kSuccess));
-
-        const std::string ping = "JUMP-OK\n";
-        REQUIRE((cMgr.invoke([&]() { return stream->write(ping.data(), ping.size()); }) == UTP_STATUS_OK));
-        std::string echoed(trailing.begin(), trailing.end());
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (echoed.size() < ping.size() && std::chrono::steady_clock::now() < dl) {
-            const auto gen = sig.generation();
-            char buf[64];
-            size_t n = 0;
-            if (cMgr.invoke([&]() { return stream->read(buf, sizeof(buf), &n); }) == UTP_STATUS_OK && n > 0) {
-                echoed.append(buf, n);
-            } else {
-                sig.wait(gen);
-            }
-        }
-        REQUIRE((echoed == ping));
+        REQUIRE((r2.status == molessh::HandshakeStatus::kModeNotSupported));
 
         cMgr.invoke([&]() { cMgr.breakLoop(); });
         cLoop.join();
@@ -968,7 +989,7 @@ void TestDirectJumpHostAndEmptyTokenPolicy() {
         daemonMgr.stop();
     }
 
-    // Part B: daemon with empty authToken -> direct PTY and direct jump-host refused; direct local SSH still allowed
+    // Part B: daemon with empty authToken rejects all direct modes.
     {
         molessh::DaemonConfig dCfg;
         dCfg.bindHost = "127.0.0.1";
@@ -982,6 +1003,7 @@ void TestDirectJumpHostAndEmptyTokenPolicy() {
         molessh::TransportManager daemonMgr(dCfg, "empty-tok-daemon");
         REQUIRE((daemonMgr.init(false)));
         molessh::SessionManager sessMgr(daemonMgr.eventLoop()->loop(), dCfg, daemonKp);
+        sessMgr.setDirectSecurityLimits(64, 10, 16);
         daemonMgr.setOnIncomingStream([&](std::shared_ptr<molessh::IMoleStream> s) {
             sessMgr.handleIncomingStream(std::move(s));
         });
@@ -1013,7 +1035,7 @@ void TestDirectJumpHostAndEmptyTokenPolicy() {
 
         molessh::HandshakeRequest jumpReq{};
         jumpReq.mode = molessh::ChannelMode::kSsh;
-        jumpReq.targetHost = "127.0.0.1";
+        jumpReq.targetHost = "0.0.0.0";
         jumpReq.targetPort = jumpEcho.port;
         jumpReq.authToken = "";
         checkSingleRequest(jumpReq, molessh::HandshakeStatus::kModeNotSupported);
@@ -1023,7 +1045,11 @@ void TestDirectJumpHostAndEmptyTokenPolicy() {
         localSshReq.targetHost = "127.0.0.1";
         localSshReq.targetPort = 0;
         localSshReq.authToken = "";
-        checkSingleRequest(localSshReq, molessh::HandshakeStatus::kSuccess);
+        checkSingleRequest(localSshReq, molessh::HandshakeStatus::kModeNotSupported);
+        localSshReq.authToken = "client-only-token";
+        checkSingleRequest(localSshReq, molessh::HandshakeStatus::kModeNotSupported);
+        localSshReq.mode = molessh::ChannelMode::kAuto;
+        checkSingleRequest(localSshReq, molessh::HandshakeStatus::kModeNotSupported);
 
         daemonMgr.invoke([&]() { daemonMgr.breakLoop(); });
         daemonThread.join();
@@ -1050,6 +1076,7 @@ void TestDirectTwoStageKexTimeoutAndNoTofuBan() {
     dCfg.enableIpv6 = false;
     dCfg.p2pEnabled = false;
     dCfg.localSshPort = echo.port;
+    dCfg.authToken = "test-direct-token";
 
     molessh::TransportManager daemonMgr(dCfg, "two-stage-kex-daemon");
     REQUIRE((daemonMgr.init(false)));
@@ -1152,6 +1179,7 @@ void TestDirectTwoStageKexTimeoutAndNoTofuBan() {
         molessh::HandshakeRequest sshReq{};
         sshReq.mode = molessh::ChannelMode::kSsh;
         sshReq.targetPort = 0;
+        sshReq.authToken = dCfg.authToken;
         const auto resp = SendHandshakeAndReadResponse(cMgr, stream, sshReq, sig, trailing);
         REQUIRE((resp.status == molessh::HandshakeStatus::kSuccess));
 
@@ -1206,6 +1234,7 @@ void TestDirectTwoStageKexTimeoutAndNoTofuBan() {
         molessh::HandshakeRequest sshReq{};
         sshReq.mode = molessh::ChannelMode::kSsh;
         sshReq.targetPort = 0;
+        sshReq.authToken = dCfg.authToken;
         std::vector<uint8_t> trailing;
         const auto resp = SendHandshakeAndReadResponse(cMgr, stream, sshReq, sig, trailing);
         REQUIRE((resp.status == molessh::HandshakeStatus::kSuccess));
@@ -1237,6 +1266,7 @@ void TestDirectPerIpPendingHandshakeCap() {
     dCfg.enableIpv6 = false;
     dCfg.p2pEnabled = false;
     dCfg.localSshPort = echo.port;
+    dCfg.authToken = "test-direct-token";
 
     molessh::TransportManager daemonMgr(dCfg, "per-ip-cap-daemon");
     REQUIRE((daemonMgr.init(false)));
@@ -1394,6 +1424,7 @@ void TestDirectPerIpPendingHandshakeCap() {
         molessh::HandshakeRequest sshReq{};
         sshReq.mode = molessh::ChannelMode::kSsh;
         sshReq.targetPort = 0;
+        sshReq.authToken = dCfg.authToken;
         std::vector<uint8_t> trailing;
         const auto resp = SendHandshakeAndReadResponse(cMgr, stream, sshReq, sig, trailing);
         REQUIRE((resp.status == molessh::HandshakeStatus::kSuccess));
@@ -1447,4 +1478,179 @@ TEST_CASE("TestDirectTwoStageKexTimeoutAndNoTofuBan", "[regression]") {
 
 TEST_CASE("TestDirectPerIpPendingHandshakeCap", "[regression]") {
     TestDirectPerIpPendingHandshakeCap();
+}
+
+TEST_CASE("Direct forwarding authenticates and exchanges target TCP data", "[forward]") {
+    using namespace molessh;
+    EchoServer echo;
+    REQUIRE(echo.start());
+    Ed25519KeyPair daemonKey{}, clientKey{};
+    REQUIRE(CryptoUtil::GenerateEd25519KeyPair(daemonKey));
+    REQUIRE(CryptoUtil::GenerateEd25519KeyPair(clientKey));
+    DaemonConfig config;
+    config.authToken = "forward-test-token";
+    config.allowJumpHost = true;
+    config.forwardAllowNetworks = {"127.0.0.1/32"};
+    config.forwardAllowPorts = {std::to_string(echo.port)};
+    config.enableIpv6 = false;
+    TransportManager daemon(config, "forward-daemon");
+    REQUIRE(daemon.init(false));
+    SessionManager manager(daemon.eventLoop()->loop(), config, daemonKey);
+    daemon.setOnIncomingStream([&](std::shared_ptr<IMoleStream> s) { manager.handleIncomingStream(std::move(s)); });
+    REQUIRE(daemon.startDirectListener("127.0.0.1", 0, false));
+    std::thread daemonLoop([&] { daemon.run(); });
+    ClientConfig clientConfig;
+    clientConfig.enableIpv6 = false;
+    TransportManager transport(clientConfig, "forward-client");
+    ActivitySignal activity;
+    std::atomic<bool> closed{false};
+    std::thread clientLoop;
+    std::array<uint8_t, 32> seen{};
+    auto stream = OpenDirectMencClient(transport, clientLoop, daemon.directBoundPort(), clientKey, activity, closed, seen);
+    HandshakeRequest request{};
+    request.mode = ChannelMode::kMux;
+    request.authToken = "wrong";
+    std::vector<uint8_t> trailing;
+    auto response = SendHandshakeAndReadResponse(transport, stream, request, activity, trailing);
+    REQUIRE(response.status == HandshakeStatus::kAuthFailed);
+    request.authToken = config.authToken;
+    response = SendHandshakeAndReadResponse(transport, stream, request, activity, trailing);
+    REQUIRE(response.status == HandshakeStatus::kSuccess);
+    bool open = false;
+    unsigned denied = 0;
+    std::string echoed;
+    MuxSession mux(MuxSession::Role::kClient, [&](const MuxFrame& frame) {
+        if (frame.type == MuxFrameType::kOpenOk) open = true;
+        if (frame.type == MuxFrameType::kOpenError) ++denied;
+        if (frame.type == MuxFrameType::kData) echoed.append(frame.payload.begin(), frame.payload.end());
+        return true;
+    });
+    REQUIRE(mux.start());
+    auto exchange = [&] {
+        std::vector<uint8_t> wire;
+        while (mux.nextOutput(wire)) {
+            REQUIRE(transport.invoke([&] { return stream->write(wire.data(), wire.size()); }) == UTP_STATUS_OK);
+            mux.outputSent();
+        }
+        uint8_t buffer[8192]; size_t n = 0;
+        const auto status = transport.invoke([&] { return stream->read(buffer, sizeof(buffer), &n); });
+        if (status == UTP_STATUS_OK && n) REQUIRE(mux.receive(buffer, n));
+        else REQUIRE(status == UTP_STATUS_WOULD_BLOCK);
+    };
+    auto waitUntil = [&](auto predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+            const auto generation = activity.generation();
+            exchange();
+            if (!predicate()) activity.wait(generation, std::chrono::milliseconds(10));
+        }
+        REQUIRE(predicate());
+    };
+    waitUntil([&] { return mux.ready(); });
+    std::vector<uint8_t> openPayload{static_cast<uint8_t>(echo.port >> 8), static_cast<uint8_t>(echo.port),
+                                     0, 0, 64, 0, 0, 9, '1','2','7','.','0','.','0','.','1'};
+    REQUIRE(mux.open(1, openPayload));
+    waitUntil([&] { return open; });
+    const std::string message = "through encrypted mux";
+    REQUIRE(mux.sendData(1, reinterpret_cast<const uint8_t*>(message.data()), message.size()));
+    waitUntil([&] { return echoed.size() == message.size(); });
+    REQUIRE(echoed == message);
+    auto deniedAddress = openPayload;
+    deniedAddress.back() = '2';
+    REQUIRE(mux.open(3, deniedAddress));
+    waitUntil([&] { return denied == 1; });
+    auto deniedPort = openPayload;
+    const uint16_t otherPort = echo.port == 65535 ? 65534 : echo.port + 1;
+    deniedPort[0] = static_cast<uint8_t>(otherPort >> 8);
+    deniedPort[1] = static_cast<uint8_t>(otherPort);
+    REQUIRE(mux.open(5, deniedPort));
+    waitUntil([&] { return denied == 2; });
+    transport.invoke([&] { transport.breakLoop(); });
+    clientLoop.join();
+    transport.stop();
+    {
+        TransportManager client(clientConfig, "forward-listener-client");
+        ActivitySignal signal;
+        std::atomic<bool> isClosed{false}, ready{false}, failed{false};
+        std::thread loop;
+        std::array<uint8_t, 32> serverKey{};
+        auto encrypted = OpenDirectMencClient(client, loop, daemon.directBoundPort(), clientKey, signal, isClosed, serverKey);
+        std::vector<uint8_t> extra;
+        const auto accepted = SendHandshakeAndReadResponse(client, encrypted, request, signal, extra);
+        REQUIRE(accepted.status == HandshakeStatus::kSuccess);
+        auto probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        REQUIRE(probe != EVUTIL_INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(bind(probe, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t len = sizeof(addr);
+        REQUIRE(getsockname(probe, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        evutil_closesocket(probe);
+        std::shared_ptr<ForwardClient> forward;
+        REQUIRE(client.invoke([&] {
+            forward = std::make_shared<ForwardClient>(client.eventLoop()->loop(), encrypted,
+                std::vector<ForwardSpec>{{"127.0.0.1", ntohs(addr.sin_port), "localhost", echo.port}},
+                [&] { ready = true; signal.notify(); },
+                [&](const std::string&) { failed = true; signal.notify(); });
+            return forward->start(extra);
+        }));
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!ready && !failed && std::chrono::steady_clock::now() < deadline) signal.wait(signal.generation());
+        REQUIRE(ready);
+        auto local = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        REQUIRE(local != EVUTIL_INVALID_SOCKET);
+        REQUIRE(connect(local, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        REQUIRE(evutil_make_socket_nonblocking(local) == 0);
+        auto second = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        REQUIRE(second != EVUTIL_INVALID_SOCKET);
+        REQUIRE(connect(second, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        REQUIRE(evutil_make_socket_nonblocking(second) == 0);
+        const std::string payload = "from listener to target";
+        const std::string payload2 = "second concurrent connection";
+        REQUIRE(send(local, payload.data(), static_cast<int>(payload.size()), 0) == static_cast<int>(payload.size()));
+        REQUIRE(send(second, payload2.data(), static_cast<int>(payload2.size()), 0) == static_cast<int>(payload2.size()));
+        std::string returned;
+        std::string returned2;
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((returned.size() < payload.size() || returned2.size() < payload2.size()) &&
+               !failed && std::chrono::steady_clock::now() < deadline) {
+            char buf[128];
+            int n = static_cast<int>(recv(local, buf, sizeof(buf), 0));
+            if (n > 0) returned.append(buf, n);
+            n = static_cast<int>(recv(second, buf, sizeof(buf), 0));
+            if (n > 0) returned2.append(buf, n);
+            if (returned.size() < payload.size() || returned2.size() < payload2.size())
+                signal.wait(signal.generation(), std::chrono::milliseconds(10));
+        }
+        REQUIRE(returned == payload);
+        REQUIRE(returned2 == payload2);
+        const std::string bulk(128 * 1024, 'z');
+        size_t sent = 0;
+        std::string bulkReturned;
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((sent < bulk.size() || bulkReturned.size() < bulk.size()) && !failed &&
+               std::chrono::steady_clock::now() < deadline) {
+            if (sent < bulk.size()) {
+                const auto n = send(local, bulk.data() + sent, static_cast<int>(bulk.size() - sent), 0);
+                if (n > 0) sent += static_cast<size_t>(n);
+            }
+            char buf[8192];
+            const int n = static_cast<int>(recv(local, buf, sizeof(buf), 0));
+            if (n > 0) bulkReturned.append(buf, n);
+            if (sent < bulk.size() || bulkReturned.size() < bulk.size())
+                signal.wait(signal.generation(), std::chrono::milliseconds(5));
+        }
+        REQUIRE(sent == bulk.size());
+        REQUIRE(bulkReturned == bulk);
+        evutil_closesocket(local);
+        evutil_closesocket(second);
+        client.invoke([&] { forward->stop(); forward.reset(); client.breakLoop(); });
+        loop.join();
+        client.stop();
+    }
+    daemon.invoke([&] { daemon.breakLoop(); });
+    daemonLoop.join();
+    daemon.stop();
+    echo.stop();
 }

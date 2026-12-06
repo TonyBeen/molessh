@@ -20,6 +20,8 @@
 #include "molessh/console_input.hpp"
 #include "molessh/crypto_util.hpp"
 #include "molessh/direct_transport.hpp"
+#include "molessh/forward_client.hpp"
+#include "molessh/forward_spec.hpp"
 #include "molessh/logger.hpp"
 #include "molessh/peer_hostkey.hpp"
 #include "molessh/protocol.hpp"
@@ -100,24 +102,6 @@ std::string StripOpenSshSuffix(const std::string& host) {
         }
     }
     return host;
-}
-
-bool HasTrailingFingerprintSuffix(std::string_view input) {
-    if (input.size() < 1 + molessh::CryptoUtil::kNodeFingerprintLength) {
-        return false;
-    }
-    const size_t sep = input.size() - molessh::CryptoUtil::kNodeFingerprintLength - 1;
-    if (input[sep] != '-') {
-        return false;
-    }
-    char lower[molessh::CryptoUtil::kNodeFingerprintLength]{};
-    const std::string_view cand = input.substr(sep + 1);
-    for (size_t i = 0; i < molessh::CryptoUtil::kNodeFingerprintLength; ++i) {
-        const char ch = cand[i];
-        lower[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
-    }
-    return molessh::CryptoUtil::IsValidCrockfordBase32Fingerprint(
-        std::string_view(lower, molessh::CryptoUtil::kNodeFingerprintLength));
 }
 
 int RunLsSubcommand(const molessh::ClientConfig& config, const std::string& cliIdentityKey, int limit) {
@@ -275,9 +259,6 @@ int main(int argc, char* argv[]) {
     uint16_t cliNtrsTcpPort = 0;
     std::string cliNatHost;
     uint16_t cliNatPort = 0;
-    std::string cliTargetHost;
-    uint16_t cliTargetPort = 0;
-    std::string cliSshUser;
     std::string cliSshKeyPath;
     std::string cliDownloadDir;
     std::string cliIdentityKey;
@@ -287,7 +268,6 @@ int main(int argc, char* argv[]) {
     bool cliTrackerAllowHttp = false;
     bool forceDirect = false;
     bool forceP2p = false;
-    uint16_t cliDirectPort = 0;
     bool acceptNewHost = false;
     std::string modeStr;
     std::string logDir;
@@ -302,7 +282,6 @@ int main(int argc, char* argv[]) {
         target->add_flag("-d,--direct", forceDirect,
                          "Connect directly via TCP IP/domain and port (bypass NTRS/Tracker)");
         target->add_flag("--p2p", forceP2p, "Force P2P hole-punch mode (disable direct endpoint auto-detection)");
-        target->add_option("--direct-port", cliDirectPort, "Direct TCP service port (default: 20022)");
         target->add_flag("--accept-new-host", acceptNewHost,
                          "Automatically trust and save unknown direct daemon host keys");
     };
@@ -338,42 +317,29 @@ int main(int argc, char* argv[]) {
 
     // Top-level direct options: e.g. molessh [user@]node_id or [user@]host[:port]
     app.add_option("destination", destination, "Target [user@]host[:port], node_id, or configured host alias");
-    app.add_option("-u,--user", cliSshUser, "SSH username");
     app.add_option("-i,--identity", cliSshKeyPath, "Path to SSH private key identity file");
     app.add_option("--download-dir", cliDownloadDir,
                    "Local directory to save ZMODEM (sz) downloads (default: current directory)");
-    app.add_option("-H,--host", cliTargetHost, "Target host on remote LAN (default: 127.0.0.1)");
-    app.add_option("-p,--port", cliTargetPort, "Target port (default: 22)");
     app.add_option("-m,--mode", modeStr, "Channel mode: auto, ssh, pty (default: auto)");
     app.add_option("-c,--config", configPath, "Path to configuration file");
     addNetworkOpts(&app);
 
-    // Subcommand: connect
-    auto* subConnect = app.add_subcommand("connect", "Connect to remote peer in interactive terminal session");
-    subConnect->add_option("peer", peerId, "Target remote peer [user@]node_id or alias");
-    subConnect->add_option("-c,--config", configPath, "Path to configuration file");
-    subConnect->add_option("-u,--user", cliSshUser, "SSH username");
-    subConnect->add_option("-i,--identity", cliSshKeyPath, "Path to SSH private key identity file");
-    subConnect->add_option("--download-dir", cliDownloadDir,
-                          "Local directory to save ZMODEM (sz) downloads (default: current directory)");
-    subConnect->add_option("-H,--host", cliTargetHost, "Target host on remote LAN (default: 127.0.0.1)");
-    subConnect->add_option("-p,--port", cliTargetPort, "Target port (default: 22)");
-    subConnect->add_option("-m,--mode", modeStr, "Channel mode: auto, ssh, pty (default: auto)");
-    addNetworkOpts(subConnect);
-
     // Subcommand: proxy
     auto* subProxy = app.add_subcommand("proxy", "SSH ProxyCommand transparent I/O pipe");
     subProxy->add_option("peer", peerId, "Target remote peer Node ID or alias")->required();
-    subProxy->add_option("target_port", proxyPositionalPort, "Target port (e.g. from OpenSSH %p)");
+    subProxy->add_option("openssh_port", proxyPositionalPort, "OpenSSH port (accepted for compatibility; daemon selects SSH port)");
     subProxy->add_option("-c,--config", configPath, "Path to configuration file");
-    subProxy->add_option("-H,--host", cliTargetHost, "Target host on remote LAN (default: 127.0.0.1)");
-    subProxy->add_option("-p,--port", cliTargetPort, "Target port (default: 22)");
     addNetworkOpts(subProxy);
 
-    // Subcommand: probe
-    auto* subProbe = app.add_subcommand("probe", "Perform standalone NAT probe check");
-    subProbe->add_option("--nat", cliNatHost, "NAT probe server address");
-    subProbe->add_option("--nat-port", cliNatPort, "NAT probe server port");
+    std::vector<std::string> forwardArgs;
+    bool forwardQuiet = false;
+    auto* subForward = app.add_subcommand("forward", "Forward local TCP ports through an authenticated tunnel");
+    subForward->add_option("peer", peerId, "Target node or direct address")->required();
+    subForward->add_option("-L,--local", forwardArgs,
+        "[bind_address:]local_port:target_host:target_port (default bind: 127.0.0.1; bracket IPv6)")->required();
+    subForward->add_flag("-q,--quiet", forwardQuiet, "Suppress status messages");
+    subForward->add_option("-c,--config", configPath, "Path to configuration file");
+    addNetworkOpts(subForward);
 
     // Subcommand: keygen
     std::string keygenOutputPath;
@@ -404,10 +370,7 @@ int main(int argc, char* argv[]) {
     subScp->add_flag("--resume", scpResume, "Resume partial transfers when supported");
     subScp->add_flag("-q,--quiet", scpQuiet, "Suppress progress meter and non-error messages");
     subScp->add_option("-c,--config", configPath, "Path to configuration file");
-    subScp->add_option("-u,--user", cliSshUser, "SSH username");
     subScp->add_option("-i,--identity", cliSshKeyPath, "Path to SSH private key identity file");
-    subScp->add_option("-H,--host", cliTargetHost, "Target host on remote LAN (default: 127.0.0.1)");
-    subScp->add_option("--port", cliTargetPort, "Target SSH port (default: 22)");
     addNetworkOpts(subScp);
 
     // Subcommand: sftp
@@ -418,10 +381,7 @@ int main(int argc, char* argv[]) {
     subSftp->add_option("-b,--batch", sftpBatchFile, "Execute commands from batch file ('-' for stdin)");
     subSftp->add_flag("-q,--quiet", sftpQuiet, "Suppress banner and batch command echo");
     subSftp->add_option("-c,--config", configPath, "Path to configuration file");
-    subSftp->add_option("-u,--user", cliSshUser, "SSH username");
     subSftp->add_option("-i,--identity", cliSshKeyPath, "Path to SSH private key identity file");
-    subSftp->add_option("-H,--host", cliTargetHost, "Target host on remote LAN (default: 127.0.0.1)");
-    subSftp->add_option("-p,--port", cliTargetPort, "Target SSH port (default: 22)");
     addNetworkOpts(subSftp);
 
     argv = app.ensure_utf8(argv);
@@ -440,6 +400,17 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Resolve only configured identity keys here; CLI overrides remain relative
+    // to the invoking process, as with other command-line file arguments.
+    if (loadedConfig) {
+        const auto resolveKey = [&](std::string& key) {
+            key = molessh::ConfigManager::ResolveConfigPath(configPath, key);
+        };
+        resolveKey(config.identityKeyPath);
+        for (auto& entry : config.identityKeys) resolveKey(entry.second);
+        for (auto& entry : config.hosts) resolveKey(entry.second.identityKey);
+    }
+
     // Apply CLI overrides after loading config
     if (!cliNtrsHost.empty()) config.ntrsHost = cliNtrsHost;
     if (cliNtrsPort != 0) config.ntrsPort = cliNtrsPort;
@@ -447,9 +418,6 @@ int main(int argc, char* argv[]) {
     if (cliNtrsTcpPort != 0) config.ntrsTcpPort = cliNtrsTcpPort;
     if (!cliNatHost.empty()) config.natHost = cliNatHost;
     if (cliNatPort != 0) config.natPort = cliNatPort;
-    if (!cliTargetHost.empty()) config.targetHost = cliTargetHost;
-    if (cliTargetPort != 0) config.targetPort = cliTargetPort;
-    if (!cliSshUser.empty()) config.sshUser = cliSshUser;
     if (!cliSshKeyPath.empty()) config.sshKeyPath = cliSshKeyPath;
     if (!cliDownloadDir.empty()) config.downloadDir = cliDownloadDir;
     if (!cliIdentityKey.empty()) config.identityKeyPath = cliIdentityKey;
@@ -473,6 +441,23 @@ int main(int argc, char* argv[]) {
 
     const bool isScp = app.got_subcommand(subScp);
     const bool isSftp = app.got_subcommand(subSftp);
+    const bool isForward = app.got_subcommand(subForward);
+    std::vector<molessh::ForwardSpec> forwardSpecs;
+    if (isForward) {
+        if (peerId.find('@') != std::string::npos || forwardArgs.size() > 32) {
+            std::cerr << "[molessh] Forward target must not contain a username; at most 32 listeners are allowed.\n";
+            return 1;
+        }
+        for (const auto& arg : forwardArgs) {
+            molessh::ForwardSpec spec;
+            std::string error;
+            if (!molessh::ParseForwardSpec(arg, spec, error)) {
+                std::cerr << "[molessh] Invalid -L: " << error << "\n";
+                return 1;
+            }
+            forwardSpecs.push_back(std::move(spec));
+        }
+    }
     molessh::ScpTransferPlan scpPlan{};
     if (isScp) {
         std::string scpErr;
@@ -491,7 +476,7 @@ int main(int argc, char* argv[]) {
         peerId = destination;
     }
 
-    if (peerId.empty() && !app.got_subcommand(subProbe)) {
+    if (peerId.empty()) {
         std::cout << app.help();
         return 0;
     }
@@ -501,19 +486,14 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Parse [user@]target syntax (user@ overrides host/client.yaml default, -u/--user overrides both)
+    // The user in [user@]target overrides host and client configuration defaults.
     const auto atPos = peerId.find('@');
     const bool hadAtUser = (atPos != std::string::npos);
     if (hadAtUser) {
-        if (cliSshUser.empty()) {
-            config.sshUser = peerId.substr(0, atPos);
-        }
+        config.sshUser = peerId.substr(0, atPos);
         peerId = peerId.substr(atPos + 1);
     }
 
-    if (proxyPositionalPort != 0) {
-        config.targetPort = proxyPositionalPort;
-    }
 
     peerId = StripOpenSshSuffix(peerId);
     const std::string rawPeer = peerId;
@@ -533,8 +513,7 @@ int main(int argc, char* argv[]) {
     if (!cliTransport.empty()) molessh::ParseTransportPreference(cliTransport, config.transport);
 
 #if defined(MOLESSH_OS_WINDOWS)
-    if (!app.got_subcommand(subProbe) &&
-        (_setmode(STDIN_FILENO, _O_BINARY) == -1 || _setmode(STDOUT_FILENO, _O_BINARY) == -1)) {
+    if (_setmode(STDIN_FILENO, _O_BINARY) == -1 || _setmode(STDOUT_FILENO, _O_BINARY) == -1) {
         std::cerr << "[molessh] Failed to set binary mode on standard streams\n";
         return 1;
     }
@@ -542,26 +521,22 @@ int main(int argc, char* argv[]) {
 
     const bool isProxy = app.got_subcommand(subProxy);
     const bool isFileTransfer = isScp || isSftp;
-    const bool quietStatus = isProxy || (isScp && scpQuiet) || (isSftp && sftpQuiet);
+    const bool quietStatus = isProxy || (isScp && scpQuiet) || (isSftp && sftpQuiet) || (isForward && forwardQuiet);
     if (hostCfg != nullptr) {
-        if (cliSshUser.empty() && !hadAtUser && !hostCfg->user.empty()) {
+        if (!hadAtUser && !hostCfg->user.empty()) {
             config.sshUser = hostCfg->user;
         }
         if (cliSshKeyPath.empty() && !hostCfg->sshKeyPath.empty()) {
             config.sshKeyPath = molessh::ConfigManager::ExpandUserPath(hostCfg->sshKeyPath);
-        }
-        if (cliTargetHost.empty() && !hostCfg->targetHost.empty()) {
-            config.targetHost = hostCfg->targetHost;
-        }
-        if (cliTargetPort == 0 && proxyPositionalPort == 0 && hostCfg->targetPort != 0) {
-            config.targetPort = hostCfg->targetPort;
         }
         if (!isProxy && !isFileTransfer && modeStr.empty() && !hostCfg->mode.empty()) {
             modeStr = hostCfg->mode;
         }
     }
 
-    if (isProxy || isFileTransfer) {
+    if (isForward) {
+        config.mode = molessh::ChannelMode::kMux;
+    } else if (isProxy || isFileTransfer) {
         config.mode = molessh::ChannelMode::kSsh;  // ProxyCommand & SCP/SFTP require pure SSH TCP bridge
     } else if (!modeStr.empty()) {
         if (modeStr == "ssh")
@@ -590,9 +565,6 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    if (isDirectMode && cliDirectPort != 0) {
-        directEp.port = cliDirectPort;
-    }
     if (isDirectMode && config.transport == molessh::TransportPreference::kUtp &&
         (!cliTransport.empty() || (hostCfg && !hostCfg->transport.empty()))) {
         std::cerr << "[molessh] Direct TCP connections cannot use --transport utp\n";
@@ -600,9 +572,6 @@ int main(int argc, char* argv[]) {
     }
 
     config.peerId = peerId;
-    const bool isLocalTargetHost =
-        config.targetHost.empty() || config.targetHost == "127.0.0.1" || config.targetHost == "localhost";
-    const bool requireSecureChannel = (!isProxy && config.mode != molessh::ChannelMode::kSsh) || !isLocalTargetHost;
 
     // Never output logs to console in connect / proxy mode to protect terminal stream!
     molessh::Logger::GetInstance().init(logDir, config.logLevel, false);
@@ -613,65 +582,9 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
 
-    if (app.got_subcommand(subProbe)) {
-        molessh::Ed25519KeyPair probeKey{};
-        if (!molessh::CryptoUtil::GenerateEd25519KeyPair(probeKey)) {
-            std::cerr << "[molessh] Failed to generate probe identity\n";
-            return 1;
-        }
-        const std::string localPeerId = molessh::CryptoUtil::GenerateEphemeralClientPeerId(config.nodeId, probeKey.publicKey);
-        if (localPeerId.empty()) {
-            std::cerr << "[molessh] Failed to generate client peer ID\n";
-            return 1;
-        }
-        transport = std::make_unique<molessh::TransportManager>(config, localPeerId);
-        std::cout << "[molessh] Probing NAT server at " << config.natHost << ":" << config.natPort << "...\n";
-        std::atomic<bool> probeDone{false};
-
-        transport->setOnNatProbe([&](utp_status_t st, const utp_nat_probe_result_t* res) {
-            if (st == UTP_STATUS_OK && res != nullptr) {
-                char mappedIp[INET6_ADDRSTRLEN] = {0};
-                if (res->address_family == 4) {
-                    inet_ntop(AF_INET, res->primary_mapped_endpoint.address.ipv4, mappedIp, sizeof(mappedIp));
-                } else {
-                    inet_ntop(AF_INET6, res->primary_mapped_endpoint.address.ipv6, mappedIp, sizeof(mappedIp));
-                }
-                std::cout << "================ NAT Probe Result ================\n"
-                          << " NAT Type:        " << res->nat_class << " (" << molessh::NatClassToString(res->nat_class)
-                          << ")\n"
-                          << " Public Endpoint: " << mappedIp << ":" << res->primary_mapped_endpoint.port << "\n"
-                          << " Latency (RTT):   " << res->primary_rtt_ms << " ms\n"
-                          << " Port Samples:    " << static_cast<int>(res->port_sample_count) << "\n"
-                          << "==================================================\n";
-            } else {
-                std::cout << "[molessh] NAT probe completed with status: " << st << "\n";
-            }
-            probeDone = true;
-            activity.notify();
-        });
-
-        if (!transport->init() || !transport->startAsClient(false)) {
-            std::cerr << "[molessh] Failed to start NAT probe\n";
-            transport->stop();
-            return 1;
-        }
-
-        std::thread loopThread([&]() { transport->run(); });
-        const auto probeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-        while (!probeDone && std::chrono::steady_clock::now() < probeDeadline) {
-            const auto generation = activity.generation();
-            if (!probeDone) activity.wait(generation);
-        }
-        transport->invoke([&] { transport->breakLoop(); });
-        loopThread.join();
-        transport->stop();
-        return 0;
-    }
-
     // Resolve identity key & derive target endpoint/peer_id BEFORE launching transport
     const bool trackerEnabled = !isDirectMode && !config.trackerUrl.empty();
     molessh::Ed25519KeyPair identityKp{};
-    bool needSecureChannel = true;
     std::string fullNodeId;
     std::string targetPeerId;
     std::vector<molessh::ResolvedDirectAddr> directAddrs;
@@ -691,53 +604,24 @@ int main(int argc, char* argv[]) {
         }
         fullNodeId = molessh::PeerHostKeyVerifier::FormatEndpointKey(directEp.host, directEp.port);
         config.peerId = fullNodeId;
-        needSecureChannel = true;
     } else {
         const std::string chosenKeyRaw = config.resolveIdentityKey(rawPeer, peerId, cliIdentityKey);
         const std::string resolvedKeyPath = molessh::ConfigManager::ExpandUserPath(
             chosenKeyRaw.empty() ? molessh::ConfigManager::GetDefaultIdentityKeyFile() : chosenKeyRaw);
 
-        bool hasIdentityKey = false;
         std::error_code keyFsEc;
-        if (std::filesystem::exists(molessh::PathFromUtf8(resolvedKeyPath), keyFsEc)) {
-            std::string keyErr;
-            if (!molessh::CryptoUtil::LoadIdentityKeyFile(resolvedKeyPath, identityKp, &keyErr)) {
-                std::cerr << "[molessh] Failed to load identity key '" << resolvedKeyPath << "': " << keyErr << "\n";
-                return 1;
-            }
-            hasIdentityKey = true;
-        } else if (trackerEnabled) {
+        if (!std::filesystem::exists(molessh::PathFromUtf8(resolvedKeyPath), keyFsEc)) {
             std::cerr << "[molessh] Missing identity key '" << resolvedKeyPath
-                      << "' in Tracker mode (copy your daemon's identity.key or specify --identity-key)\n";
-            return 1;
-        } else if (!HasTrailingFingerprintSuffix(peerId)) {
-            std::cerr << "[molessh] Identity key '" << resolvedKeyPath
-                      << "' not found; pass a full node ID with fingerprint or configure identity_key\n";
+                      << "' for P2P (copy your daemon's identity.key or specify --identity-key)\n";
             return 1;
         }
-
-        if (!hasIdentityKey && !molessh::CryptoUtil::GenerateEd25519KeyPair(identityKp)) {
-            std::cerr << "[molessh] Failed to generate ephemeral client identity\n";
+        std::string keyErr;
+        if (!molessh::CryptoUtil::LoadIdentityKeyFile(resolvedKeyPath, identityKp, &keyErr)) {
+            std::cerr << "[molessh] Failed to load identity key '" << resolvedKeyPath << "': " << keyErr << "\n";
             return 1;
         }
-
-        if (requireSecureChannel && !hasIdentityKey) {
-            std::cerr << "[molessh] Missing identity key '" << resolvedKeyPath
-                      << "' required for encrypted PTY/auto or jump-host P2P authentication "
-                      << "(use '--mode ssh' or 'molessh proxy' for local SSH-only connections)\n";
-            return 1;
-        }
-
-        std::string matchingNodeId;
-        const bool matchingIdentity = hasIdentityKey &&
-            molessh::CryptoUtil::BuildFullNodeId(peerId, identityKp.publicKey, true, matchingNodeId);
-        needSecureChannel = requireSecureChannel ||
-            (matchingIdentity && config.targetPort != 0 && config.targetPort != molessh::kDefaultSshPort);
-
         std::string nodeErr;
-        const std::array<uint8_t, 32> zeroPub{};
-        const auto& pubForBuild = hasIdentityKey ? identityKp.publicKey : zeroPub;
-        if (!molessh::CryptoUtil::BuildFullNodeId(peerId, pubForBuild, trackerEnabled, fullNodeId, &nodeErr)) {
+        if (!molessh::CryptoUtil::BuildFullNodeId(peerId, identityKp.publicKey, true, fullNodeId, &nodeErr)) {
             std::cerr << "[molessh] Node ID validation failed for '" << peerId << "': " << nodeErr << "\n";
             return 1;
         }
@@ -828,6 +712,11 @@ int main(int argc, char* argv[]) {
         transport->invoke([&] {
             if (seedRefresher) {
                 seedRefresher->stop();
+            }
+            // uTP 流由 Context 持有，须先在事件线程关闭包装流，再销毁 Context。
+            if (activeStream) {
+                activeStream->close();
+                activeStream.reset();
             }
             transport->breakLoop();
         });
@@ -960,7 +849,7 @@ int main(int argc, char* argv[]) {
         });
     };
 
-    if (needSecureChannel) {
+    {
         molessh::PeerKeyVerifier peerVerifier;
         bool newlyTrustedHost = false;
         if (isDirectMode) {
@@ -1136,25 +1025,31 @@ int main(int argc, char* argv[]) {
     req.mode = config.mode;
     req.rows = rows;
     req.cols = cols;
-    req.targetHost = config.targetHost;
-    req.targetPort = config.targetPort;
-    req.authToken = needSecureChannel ? config.resolveToken(rawPeer, peerId) : "";
+    req.targetHost = "127.0.0.1";
+    req.targetPort = 0;
+    req.authToken = config.resolveToken(rawPeer, peerId);
 
     molessh::HandshakeResponse resp{};
     bool handshakeReceived = false;
+    bool handshakeRequestInvalid = false;
+    utp_status_t handshakeIoStatus = UTP_STATUS_OK;
     int authAttempts = 0;
     constexpr int kMaxAuthAttempts = 3;
 
     while (g_clientRunning && authAttempts < kMaxAuthAttempts) {
+        handshakeReceived = false;
         auto reqFrame = req.serialize();
         if (reqFrame.empty()) {
             std::cerr << "[molessh] Target host or authentication token exceeds the protocol length limit.\n";
+            handshakeRequestInvalid = true;
             break;
         }
-        streamWrite(reqFrame.data(), reqFrame.size());
+        handshakeIoStatus = streamWrite(reqFrame.data(), reqFrame.size());
+        if (handshakeIoStatus != UTP_STATUS_OK) {
+            break;
+        }
 
         std::vector<uint8_t> respBuffer;
-        handshakeReceived = false;
         prefetched.clear();
 
         while (g_clientRunning && !handshakeReceived) {
@@ -1169,6 +1064,7 @@ int main(int argc, char* argv[]) {
                     break;
                 }
             } else if (st != UTP_STATUS_OK && st != UTP_STATUS_WOULD_BLOCK) {
+                handshakeIoStatus = st;
                 break;
             } else {
                 activity.wait(generation);
@@ -1220,13 +1116,59 @@ int main(int argc, char* argv[]) {
     }
 
     if (!handshakeReceived || resp.status != molessh::HandshakeStatus::kSuccess) {
-        if (resp.status != molessh::HandshakeStatus::kAuthFailed) {
+        if (isForward && handshakeReceived && resp.status == molessh::HandshakeStatus::kModeNotSupported) {
+            std::cerr << "[molessh] Forwarding is unavailable on the remote daemon; check allow_jump_host "
+                         "and upgrade molesshd if needed.\n";
+        }
+        if (!handshakeReceived && !handshakeRequestInvalid && g_clientRunning) {
+            std::cerr << "[molessh] Handshake failed before receiving a response (transport status: "
+                      << static_cast<int>(handshakeIoStatus) << ")\n";
+        } else if (handshakeReceived && resp.status != molessh::HandshakeStatus::kAuthFailed) {
             std::string err = resp.message.empty() ? "Remote rejected handshake" : resp.message;
             std::cerr << "[molessh] Handshake failed: " << err << " (status code: " << static_cast<int>(resp.status)
                       << ")\n";
         }
         shutdownTransport();
         return 1;
+    }
+
+    if (isForward) {
+        if (resp.negotiatedMode != molessh::ChannelMode::kMux) {
+            std::cerr << "[molessh] Remote returned an invalid forwarding mode.\n";
+            shutdownTransport();
+            return 1;
+        }
+        std::atomic<bool> done{false};
+        std::string forwardError;
+        std::shared_ptr<molessh::ForwardClient> forward;
+        const bool started = transport->invoke([&] {
+            forward = std::make_shared<molessh::ForwardClient>(transport->eventLoop()->loop(), activeStream,
+                forwardSpecs, [&] { if (!forwardQuiet) std::cerr << "[molessh] TCP forwarding is ready.\n"; },
+                [&](const std::string& why) { forwardError = why; done = true; activity.notify(); });
+            return forward->start(prefetched);
+        });
+        if (!started && !done) { forwardError = "failed to start forwarding"; done = true; }
+        while (g_clientRunning && !done) {
+            const auto generation = activity.generation();
+            if (!done) activity.wait(generation);
+        }
+        transport->invoke([&] { if (forward) forward->stop(); forward.reset(); });
+        if (!forwardError.empty()) std::cerr << "[molessh] " << forwardError << "\n";
+        shutdownTransport();
+        return forwardError.empty() ? 0 : 1;
+    }
+
+    // An unspecified port is selected by the daemon. Preserve the actual port
+    // for SSH host-key verification instead of silently attributing it to 22.
+    if (config.targetPort == 0 && resp.negotiatedMode == molessh::ChannelMode::kSsh && !isProxy) {
+        uint16_t actualPort = 0;
+        if (!resp.sshPort(actualPort)) {
+            std::cerr << "[molessh] Remote did not report a valid SSH port. "
+                         "The remote molesshd may be outdated; please upgrade it.\n";
+            shutdownTransport();
+            return 1;
+        }
+        config.targetPort = actualPort;
     }
 
     int exitCode = 0;

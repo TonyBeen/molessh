@@ -3,7 +3,7 @@ if(POLICY CMP0091)
     cmake_policy(SET CMP0091 NEW)
     set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
 endif()
-project(molessh VERSION 0.8.3 LANGUAGES C CXX)
+project(molessh VERSION 0.8.9 LANGUAGES C CXX)
 
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/3rd/libutp/libutp/CMakeLists.txt")
     message(FATAL_ERROR "This source snapshot does not include its third-party dependencies, including libutp. See README.md.")
@@ -122,7 +122,7 @@ set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(CRYPTO_BACKEND "mbedTLS" CACHE STRING "" FORCE)
 set(MBEDCRYPTO_LIBRARY utp_mbedcrypto CACHE STRING "" FORCE)
 set(MBEDTLS_FOUND TRUE CACHE BOOL "" FORCE)
-set(MBEDTLS_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/3rd/libutp/libutp/3rd/mbedtls/include")
+set(MBEDTLS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rd/libutp/libutp/3rd/mbedtls/include" CACHE PATH "Bundled Mbed TLS headers for libssh2" FORCE)
 # libssh2 is an archive; the final application already links the bundled
 # crypto target through molessh_common. Keep this empty to avoid exporting a
 # nested target from libssh2's standalone package metadata.

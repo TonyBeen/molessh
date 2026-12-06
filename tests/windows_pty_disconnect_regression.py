@@ -2,7 +2,7 @@
 """Verify a Windows CMD daemon remains responsive after a PTY client disconnects.
 
 Run on a POSIX client with a configured and trusted Windows daemon, for example:
-  python3 windows_pty_disconnect_regression.py -- molessh connect node -m pty
+  python3 windows_pty_disconnect_regression.py -- molessh node -m pty
 """
 
 import argparse

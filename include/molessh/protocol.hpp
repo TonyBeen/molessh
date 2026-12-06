@@ -39,6 +39,8 @@ struct HandshakeResponse {
     std::string message;
 
     [[nodiscard]] std::vector<uint8_t> serialize() const;
+    [[nodiscard]] static std::string SshPortMessage(uint16_t port);
+    [[nodiscard]] bool sshPort(uint16_t& outPort) const;
     [[nodiscard]] static bool Deserialize(const uint8_t* data, size_t length, HandshakeResponse& outResponse,
                                           size_t& outConsumed);
     [[nodiscard]] static bool DeserializeWithTrailing(const std::vector<uint8_t>& data,

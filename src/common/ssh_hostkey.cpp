@@ -160,12 +160,16 @@ HostKeyVerifyStatus SshHostKeyVerifier::VerifyOrTrust(LIBSSH2_SESSION* session, 
 
     const uint16_t effectivePort = (port == 0) ? kDefaultSshPort : port;
     const std::string scopedEntry = FormatScopedHostEntry(hostLabel, effectivePort);
-    const int checkMask = LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW;
+    // Pass the encoded length explicitly. Recent libssh2 revisions compare
+    // base64 lengths, including when callers pass an already encoded key.
+    std::string encodedKey = Base64EncodeNoPad(rawKey, keyLen);
+    while (encodedKey.size() % 4 != 0) encodedKey.push_back('=');
+    const int checkMask = LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_BASE64;
 
     struct libssh2_knownhost* foundEntry = nullptr;
     // Check with exact scoped "[peer__targetHost]:port" key so different peers/ports never collide.
-    const int checkRc = libssh2_knownhost_check(hosts, scopedEntry.c_str(), reinterpret_cast<const char*>(rawKey),
-                                                keyLen, checkMask, &foundEntry);
+    const int checkRc = libssh2_knownhost_check(hosts, scopedEntry.c_str(), encodedKey.data(),
+                                                encodedKey.size(), checkMask, &foundEntry);
 
     if (checkRc == LIBSSH2_KNOWNHOST_CHECK_MATCH) {
         libssh2_knownhost_free(hosts);
@@ -272,7 +276,7 @@ HostKeyVerifyStatus SshHostKeyVerifier::VerifyOrTrust(LIBSSH2_SESSION* session, 
         return HostKeyVerifyStatus::kError;
     }
     const int updatedCheck = libssh2_knownhost_check(hosts, scopedEntry.c_str(),
-        reinterpret_cast<const char*>(rawKey), keyLen, checkMask, nullptr);
+        encodedKey.data(), encodedKey.size(), checkMask, nullptr);
     if (updatedCheck != LIBSSH2_KNOWNHOST_CHECK_NOTFOUND) {
         libssh2_knownhost_free(hosts);
         if (updatedCheck == LIBSSH2_KNOWNHOST_CHECK_MATCH) return HostKeyVerifyStatus::kMatch;

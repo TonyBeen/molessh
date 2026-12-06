@@ -1,6 +1,10 @@
 # MoleSSH
 
-MoleSSH 是远程终端与文件传输工具，包含客户端 `molessh` 和受控端程序 `molesshd`。代码支持直接 TCP 连接，以及基于 TCP 或 uTP 的 P2P 连接，并提供 SSH、SFTP、SCP 和 OpenSSH ProxyCommand 等功能。
+MoleSSH 是远程终端与文件传输工具，包含客户端 `molessh` 和受控端程序 `molesshd`。代码支持直接 TCP 连接，以及基于 TCP 或 uTP 的 P2P 连接，并提供 SSH、SFTP、SCP、本地 TCP 端口转发和 OpenSSH ProxyCommand 等功能。
+
+## 下载与使用
+
+从 [Releases](https://github.com/TonyBeen/molessh/releases) 下载适合系统和架构的程序。配置、连接、文件传输与常见问题请参阅 [详细使用说明](docs/usage.md)。
 
 ## 源码范围
 
@@ -14,7 +18,7 @@ git -C 3rd/upnp config submodule.3rd/log2.update none
 git submodule update --init --recursive
 ```
 
-源码中的 Tracker、NTRS 和 NAT 服务默认地址为空。使用相关功能需要自行配置可用的服务地址；本仓库不提供这些服务。
+源码中的 Tracker、NTRS 和 NAT 服务默认地址为空。Release 程序的内置配置可能与公开源码不同。
 
 ## 许可证
 

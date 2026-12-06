@@ -54,8 +54,6 @@ struct HostConfig {
     std::string sshKeyPath;   // Optional SSH private key path
     std::string authToken;    // Optional token
     std::string identityKey;  // Optional P2P identity_key path
-    std::string targetHost;   // Optional remote LAN target host
-    uint16_t targetPort{0};   // Optional remote SSH port (0 = inherit)
     std::string mode;         // Optional: "auto", "ssh", "pty"
 };
 
@@ -63,8 +61,8 @@ struct ClientConfig : public CommonConfig {
     std::string nodeId;  // Empty generates a random eight-character name per invocation.
     std::string peerId;
     ChannelMode mode{ChannelMode::kAuto};
-    std::string targetHost{"127.0.0.1"};
-    uint16_t targetPort{kDefaultSshPort};
+    std::string targetHost{"127.0.0.1"};  // Internal SSH host-key label
+    uint16_t targetPort{0};  // Actual SSH port reported by the daemon
     std::string sshUser;
     std::string sshKeyPath;
     std::string sshPassword;
@@ -147,6 +145,8 @@ struct DaemonConfig : public CommonConfig {
     uint16_t listenPort{kDefaultDirectPort};
     uint16_t localSshPort{kDefaultSshPort};
     bool allowJumpHost{false};
+    std::vector<std::string> forwardAllowNetworks;
+    std::vector<std::string> forwardAllowPorts;
     bool p2pEnabled{true};
     std::string defaultShell{"auto"};  // auto, bash, sh, powershell, cmd, pwsh
     std::string auditLogPath;          // Empty => <log_dir>/auth.log; "none"/"off" => disable separate file
@@ -160,6 +160,8 @@ public:
     static std::string GetDefaultClientConfigFile();
     static std::string GetDefaultIdentityKeyFile();
     static std::string ExpandUserPath(const std::string& path);
+    // Resolve a path read from a configuration file against its directory.
+    static std::string ResolveConfigPath(const std::string& configPath, const std::string& path);
     static std::string GenerateRandomNodeId();
     static std::string GenerateRandomToken(size_t length = 16);
 
