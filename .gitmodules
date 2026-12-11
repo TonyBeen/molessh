@@ -1,14 +1,14 @@
 [submodule "3rd/libutp"]
 	path = 3rd/libutp
-	url = git@github.com:TonyBeen/eular.git
-	branch = dev/libutp
+	url = https://github.com/TonyBeen/libutp-public.git
+	branch = master
 [submodule "3rd/utils"]
 	path = 3rd/utils
-	url = git@github.com:TonyBeen/eular.git
-	branch = pkg/utils
+	url = https://github.com/TonyBeen/utils-public.git
+	branch = master
 [submodule "3rd/upnp"]
 	path = 3rd/upnp
-	url = git@github.com:TonyBeen/upnp.git
+	url = https://github.com/TonyBeen/upnp-public.git
 	branch = master
 [submodule "3rd/libssh2"]
 	path = 3rd/libssh2
@@ -19,7 +19,7 @@
 	url = https://github.com/yaml/libyaml.git
 [submodule "3rd/libtcppunch"]
 	path = 3rd/libtcppunch
-	url = git@github.com:TonyBeen/libtcppunch.git
+	url = https://github.com/TonyBeen/libtcppunch-public.git
 	branch = master
 [submodule "3rd/log2"]
 	path = 3rd/log2
